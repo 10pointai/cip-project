@@ -161,7 +161,7 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
 
   // Vehicle modal accordions
   const [vehDetailsOpen, setVehDetailsOpen] = useState(true);
-  const [vehLoanOpen, setVehLoanOpen] = useState(true);
+  const [vehLoanOpen, setVehLoanOpen] = useState(false);
 
   // Close the driver search list when clicking outside it
   useEffect(() => {
@@ -185,7 +185,6 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
   const [formVehEmiAmount, setFormVehEmiAmount] = useState<string>('');
   const [formVehEmiDueDay, setFormVehEmiDueDay] = useState<string>('10');
   const [formVehEmiAccountId, setFormVehEmiAccountId] = useState<string>('');
-  const [formVehEmiStartDate, setFormVehEmiStartDate] = useState<string>('');
   const [formVehEmiOpenPaid, setFormVehEmiOpenPaid] = useState<string>('0');
   const [formVehEmiStatus, setFormVehEmiStatus] = useState<'active' | 'closed' | 'defaulted'>('active');
   const [formVehEmiNotes, setFormVehEmiNotes] = useState<string>('');
@@ -393,6 +392,7 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
     setStagedVehicleDocs([]);
     const emi = veh?.emiDetails;
     const resetEmiFields = (from?: VehicleEmiDetails) => {
+      emiAmountPinned.current = false; // fresh modal → auto-suggest active
       setFormVehEmiFinancier(from?.financierName || '');
       setFormVehEmiLoanAccNo(from?.loanAccountNumber || '');
       setFormVehEmiTotalLoan(from?.totalLoanAmount ? String(from.totalLoanAmount) : '');
@@ -400,7 +400,6 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
       setFormVehEmiAmount(from?.monthlyEmiAmount ? String(from.monthlyEmiAmount) : '');
       setFormVehEmiDueDay(from?.emiDueDay ? String(from.emiDueDay) : '10');
       setFormVehEmiAccountId(from?.emiAccountId || '');
-      setFormVehEmiStartDate(from?.loanStartDate || '');
       setFormVehEmiOpenPaid(from?.paidEmisCount !== undefined ? String(from.paidEmisCount) : '0');
       setFormVehEmiStatus(from?.status || 'active');
       setFormVehEmiNotes(from?.notes || '');
@@ -427,17 +426,22 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
     setVehDriverPickerOpen(false);
     setVehDriverQuery('');
     setVehDetailsOpen(true);
-    setVehLoanOpen(true);
+    // Loan accordion: collapsed on add; on edit open only when the vehicle
+    // already carries EMI details.
+    setVehLoanOpen(!!(veh?.emiDetails?.hasEmi));
     setIsVehicleModalOpen(true);
   };
 
-  // EMI amount auto-suggest: entering Loan Amount + Tenure prefills the
-  // monthly EMI (flat spread) when the operator hasn't typed one yet.
+  // EMI amount auto-suggest: entering Loan Amount + Tenure recomputes the
+  // monthly EMI (flat spread, rounded UP so tenure × EMI always covers the
+  // loan) as long as the operator hasn't typed a Monthly EMI of their own —
+  // typing into the EMI field pins it; clearing it back to '' un-pins.
+  const emiAmountPinned = useRef(false);
   const handleEmiLoanParamsChange = (loan: string, tenure: string) => {
     const loanNum = Number(loan) || 0;
     const tenureNum = Number(tenure) || 0;
-    if (loanNum > 0 && tenureNum > 0 && (!formVehEmiAmount || Number(formVehEmiAmount) === 0)) {
-      setFormVehEmiAmount(String(Math.round(loanNum / tenureNum)));
+    if (loanNum > 0 && tenureNum > 0 && !emiAmountPinned.current) {
+      setFormVehEmiAmount(String(Math.ceil(loanNum / tenureNum)));
     }
   };
 
@@ -454,6 +458,7 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
     // linked account + due day + EMI amount is auto-deducted by the cron.
     const emiAmountNum = Number(formVehEmiAmount) || 0;
     const hasLoan = emiAmountNum > 0;
+    const hadEmi = !!editingVehicle?.emiDetails?.hasEmi;
     if (hasLoan && !formVehEmiAccountId) {
       // Required field (client directive): a financed vehicle must have the
       // account it auto-debits from selected.
@@ -462,9 +467,6 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
       return;
     }
     const tenureNum = Number(formVehEmiTenureMonths) || 0;
-    const loanEndDate = hasLoan && formVehEmiStartDate && tenureNum > 0
-      ? addMonthsIso(formVehEmiStartDate, tenureNum)
-      : undefined;
     const emiDetails: VehicleEmiDetails = {
       ...(editingVehicle?.emiDetails || {}),
       hasEmi: hasLoan,
@@ -473,8 +475,16 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
       totalTenureMonths: hasLoan ? (tenureNum > 0 ? tenureNum : undefined) : undefined,
       emiDueDay: hasLoan ? Math.min(31, Math.max(1, Number(formVehEmiDueDay) || 10)) : undefined,
       emiAccountId: hasLoan ? (formVehEmiAccountId || undefined) : undefined,
-      loanStartDate: formVehEmiStartDate || undefined,
-      loanEndDate: loanEndDate || undefined,
+      // Auto-debit anchor: the IST day this loan config was saved. The cron
+      // never posts an EMI due before it — attaching a loan on the 15th does
+      // not back-deduct this month's 10th (or any earlier) installment.
+      // Re-attaching a loan (hadEmi false) re-stamps it; an ongoing loan's
+      // anchor survives the edit untouched.
+      emiActivatedOn: hasLoan
+        ? (hadEmi ? editingVehicle.emiDetails?.emiActivatedOn : istToday)
+        : undefined,
+      // loanStartDate/loanEndDate are no longer captured — historic values on
+      // the existing emiDetails survive the spread untouched.
       paidEmisCount: hasLoan ? (Number(formVehEmiOpenPaid) || 0) : undefined,
       financierName: formVehEmiFinancier.trim() || undefined,
       loanAccountNumber: formVehEmiLoanAccNo.trim() || undefined,
@@ -526,17 +536,6 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
     setIsVehicleModalOpen(false);
     setEditingVehicle(null);
   };
-
-  /** Month-accurate YYYY-MM-DD adder (day-clamped: Jan 31 + 1m → Feb 28). */
-  function addMonthsIso(ymd: string, months: number): string {
-    const d = new Date(`${ymd}T00:00:00Z`);
-    const day = d.getUTCDate();
-    d.setUTCDate(1);
-    d.setUTCMonth(d.getUTCMonth() + months);
-    const lastDay = new Date(d.getUTCFullYear(), d.getUTCMonth() + 1, 0).getUTCDate();
-    d.setUTCDate(Math.min(day, lastDay));
-    return d.toISOString().split('T')[0];
-  }
 
   // --- EMI ENTRY LEDGER ----------
   /** Record Manual: open the entry form prefilled against a vehicle (or generic). */
@@ -1238,7 +1237,10 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                     const dueDateThis = `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}-${String(dueDayThis).padStart(2, '0')}`;
                     const daysUntil = Math.round((Date.parse(`${dueDateThis}T00:00:00Z`) - Date.parse(`${istToday}T00:00:00Z`)) / 86_400_000);
                     const postedThisMonth = postedEntries.some(e => String(e.date).slice(0, 7) === dueDateThis.slice(0, 7));
-                    const isAlertWindow = !postedThisMonth && emi?.status !== 'closed' && daysUntil <= 2;
+                    // A due date predating the loan's activation (emiActivatedOn)
+                    // never auto-posts — don't flag it overdue.
+                    const duePredatesActivation = !!emi?.emiActivatedOn && dueDateThis < emi.emiActivatedOn;
+                    const isAlertWindow = !postedThisMonth && !duePredatesActivation && emi?.status !== 'closed' && daysUntil <= 2;
                     const isOverdue = isAlertWindow && daysUntil < 0;
                     const isDueSoon = isAlertWindow && daysUntil >= 0;
                     const vehicleShortOfFunds = isAlertWindow && emi?.emiAccountId
@@ -2348,7 +2350,12 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                         type="number"
                         placeholder="e.g. 48500"
                         value={formVehEmiAmount}
-                        onChange={(e) => setFormVehEmiAmount(e.target.value)}
+                        onChange={(e) => {
+                          setFormVehEmiAmount(e.target.value);
+                          // Typing a value yourself pins it against the
+                          // loan/tenure auto-suggest; clearing un-pins again.
+                          emiAmountPinned.current = e.target.value !== '';
+                        }}
                         className="w-full p-2.5 border border-[var(--color-outline-variant)] rounded-xl text-sm bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)] font-mono font-bold focus:outline-none"
                       />
                     </div>
@@ -2383,29 +2390,17 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="text-xs font-bold text-[var(--color-on-surface-variant)] uppercase">Loan Start Date</label>
-                      <input
-                        type="date"
-                        value={formVehEmiStartDate}
-                        onChange={(e) => setFormVehEmiStartDate(e.target.value)}
-                        className="w-full p-2.5 border border-[var(--color-outline-variant)] rounded-xl text-sm bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)] focus:outline-none"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-xs font-bold text-[var(--color-on-surface-variant)] uppercase">EMIs Paid Before System</label>
-                      <input
-                        type="number"
-                        min="0"
-                        placeholder="e.g. 6"
-                        value={formVehEmiOpenPaid}
-                        onChange={(e) => setFormVehEmiOpenPaid(e.target.value)}
-                        title="Installments already paid outside this system (opening count) — EMIs left derive from this"
-                        className="w-full p-2.5 border border-[var(--color-outline-variant)] rounded-xl text-sm bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)] focus:outline-none"
-                      />
-                    </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-[var(--color-on-surface-variant)] uppercase">EMIs Paid Before System</label>
+                    <input
+                      type="number"
+                      min="0"
+                      placeholder="e.g. 6"
+                      value={formVehEmiOpenPaid}
+                      onChange={(e) => setFormVehEmiOpenPaid(e.target.value)}
+                      title="Installments already paid outside this system (opening count) — EMIs left derive from this"
+                      className="w-full p-2.5 border border-[var(--color-outline-variant)] rounded-xl text-sm bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)] focus:outline-none"
+                    />
                   </div>
 
                   <div className="grid grid-cols-2 gap-3">

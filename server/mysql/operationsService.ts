@@ -125,10 +125,15 @@ async function attachMovementsToItems(items: Item[]): Promise<Item[]> {
     const rows = await executeMysqlQuery(
       `SELECT sm.*, p.name AS party_display,
               loc.name AS location_display,
-              veh.registration_number AS vehicle_display
+              veh.registration_number AS vehicle_display,
+              -- DONE-BY AUDIT (2026-11-27): ledger actor lives only as a FK;
+              -- the name is a live view of the users master.
+              u.full_name AS created_by_name,
+              u.username AS created_by_username
        FROM stock_movements sm
        LEFT JOIN parties p ON p.id = sm.party_id
        LEFT JOIN item_locations loc ON loc.id = sm.location_id
+       LEFT JOIN users u ON u.id = sm.created_by_id
        -- Fleet diesel fills: the movement's source is the VEHICLE (plate
        -- resolved through the vehicle_expense_entries doc it traces to).
        LEFT JOIN vehicle_expense_entries vxe ON vxe.id = sm.reference_id AND sm.reference_type = 'vehicle_expense'
@@ -175,6 +180,8 @@ async function attachMovementsToItems(items: Item[]): Promise<Item[]> {
         locationName: m.location_display || undefined,
         sourcePartyOrBatch: m.party_display || m.vehicle_display || undefined,
         notes: m.notes || undefined,
+        createdById: m.created_by_id || undefined,
+        createdByName: m.created_by_name || m.created_by_username || undefined,
       });
     }
 
@@ -639,8 +646,8 @@ export async function addSaleStageDirect(id: string, stageInput: any, actorId?: 
   return serverDb.addSaleStage(id, stageInput, actorId);
 }
 
-export async function deleteSaleDirect(id: string): Promise<boolean> {
-  return serverDb.deleteSale(id);
+export async function deleteSaleDirect(id: string, actorId?: string): Promise<boolean> {
+  return serverDb.deleteSale(id, actorId);
 }
 
 /** Next RST serial for the Add-Sale form's prefill (server-minted authority). */
@@ -706,8 +713,8 @@ export async function addPurchaseStageDirect(id: string, stageInput: any, actorI
   return serverDb.addPurchaseStage(id, stageInput, actorId);
 }
 
-export async function deletePurchaseDirect(id: string): Promise<boolean> {
-  return serverDb.deletePurchase(id);
+export async function deletePurchaseDirect(id: string, actorId?: string): Promise<boolean> {
+  return serverDb.deletePurchase(id, actorId);
 }
 
 // ==========================================
@@ -752,6 +759,7 @@ export async function fetchVehiclesDirect(): Promise<Vehicle[]> {
       loanAccountNumber: v.emi_loan_account_number || undefined,
       monthlyEmiAmount: parseNum(v.emi_amount) || undefined,
       emiDueDay: Number(v.emi_due_day) || undefined,
+      emiActivatedOn: v.emi_activated_on || undefined,
       loanStartDate: v.emi_loan_start_date || undefined,
       loanEndDate: v.emi_loan_end_date || undefined,
       totalLoanAmount: parseNum(v.emi_total_loan_amount) || undefined,
@@ -1143,10 +1151,10 @@ export async function createVehicleDirect(vehData: any, actorId?: string): Promi
       assigned_driver_id, insurance_expiry_date, insurance_monthly_amount,
       fitness_expiry_date, notes, created_by_id, updated_by_id, created_at,
       emi_has_emi, emi_financier_name, emi_loan_account_number, emi_amount,
-      emi_due_day, emi_loan_start_date, emi_loan_end_date, emi_total_loan_amount,
+      emi_due_day, emi_activated_on, emi_loan_start_date, emi_loan_end_date, emi_total_loan_amount,
       emi_interest_rate, emi_tenure_months, emi_paid_count, emi_account_id,
       emi_auto_debit_account, emi_status, emi_last_payment_date, emi_notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE
       registration_number=VALUES(registration_number), type=VALUES(type),
       capacity_tonnes=VALUES(capacity_tonnes), ownership=VALUES(ownership),
@@ -1156,7 +1164,8 @@ export async function createVehicleDirect(vehData: any, actorId?: string): Promi
       fitness_expiry_date=VALUES(fitness_expiry_date), notes=VALUES(notes),
       emi_has_emi=VALUES(emi_has_emi), emi_financier_name=VALUES(emi_financier_name),
       emi_loan_account_number=VALUES(emi_loan_account_number), emi_amount=VALUES(emi_amount),
-      emi_due_day=VALUES(emi_due_day), emi_loan_start_date=VALUES(emi_loan_start_date),
+      emi_due_day=VALUES(emi_due_day), emi_activated_on=VALUES(emi_activated_on),
+      emi_loan_start_date=VALUES(emi_loan_start_date),
       emi_loan_end_date=VALUES(emi_loan_end_date), emi_total_loan_amount=VALUES(emi_total_loan_amount),
       emi_interest_rate=VALUES(emi_interest_rate), emi_tenure_months=VALUES(emi_tenure_months),
       emi_paid_count=VALUES(emi_paid_count), emi_account_id=VALUES(emi_account_id),
@@ -1183,6 +1192,7 @@ export async function createVehicleDirect(vehData: any, actorId?: string): Promi
       veh.emiDetails?.loanAccountNumber || null,
       veh.emiDetails?.monthlyEmiAmount ?? null,
       veh.emiDetails?.emiDueDay ?? null,
+      veh.emiDetails?.emiActivatedOn || null,
       veh.emiDetails?.loanStartDate || null,
       veh.emiDetails?.loanEndDate || null,
       veh.emiDetails?.totalLoanAmount ?? null,

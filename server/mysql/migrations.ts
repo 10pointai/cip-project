@@ -1008,6 +1008,7 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           ['emi_loan_account_number', 'VARCHAR(64) NULL', null],
           ['emi_amount', 'DECIMAL(14,2) NULL', null],
           ['emi_due_day', 'INT NULL', null],
+          ['emi_activated_on', 'VARCHAR(32) NULL', null],
           ['emi_loan_start_date', 'VARCHAR(32) NULL', null],
           ['emi_loan_end_date', 'VARCHAR(32) NULL', null],
           ['emi_total_loan_amount', 'DECIMAL(14,2) NULL', null],
@@ -1778,6 +1779,9 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           notes TEXT,
           movement_date VARCHAR(32) NOT NULL,
           created_at VARCHAR(64) NOT NULL,
+          -- DONE-BY AUDIT (2026-11-27): the acting user FK on every ledger row
+          -- (names JOIN at read time — see attachMovementsToItems).
+          created_by_id VARCHAR(64),
           INDEX idx_sm_item (item_id),
           INDEX idx_sm_item_date (item_id, movement_date),
           INDEX idx_sm_location (location_id),
@@ -1785,6 +1789,19 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           INDEX idx_sm_ref (reference_number)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
+
+      // DONE-BY AUDIT (2026-11-27): stamp the ledger's acting-user column on
+      // stock_movements tables created before this migration shipped.
+      try {
+        const [smCols]: any = await conn.query('SHOW COLUMNS FROM stock_movements');
+        const smColNames = (smCols || []).map((c: any) => c.Field);
+        if (!smColNames.includes('created_by_id')) {
+          await conn.query('ALTER TABLE stock_movements ADD COLUMN created_by_id VARCHAR(64) NULL AFTER created_at');
+          console.log('[MySQL Migration] Added created_by_id column to stock_movements table.');
+        }
+      } catch (alterErr: any) {
+        console.warn('[MySQL Migration] Stock movements actor column alter check notice:', alterErr.message);
+      }
 
       // Migrate pre-normalization shapes of these tables (denormalized name columns -> FK cols).
       try {

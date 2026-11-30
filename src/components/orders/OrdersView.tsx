@@ -228,6 +228,13 @@ export function OrdersView({
   // Fetch available accounts, vehicles & storage locations for dropdown selection
   const accounts = useMemo(() => localDb.getAccounts(), [isFormOpen]);
   const registeredVehicles = useMemo(() => localDb.getVehicles(), [isFormOpen]);
+  // Driver-mapped vehicles ONLY (2026-11-30 client rule): a sales order's
+  // dispatch vehicle must carry a mapped driver — unmapped trucks never
+  // appear in the picker and the save refuses them.
+  const dispatchableVehicles = useMemo(
+    () => registeredVehicles.filter((v) => !!v.currentDriverId),
+    [registeredVehicles]
+  );
   const availableLocations = useMemo(() => localDb.getLocations(), [isFormOpen]);
 
   // --- PRODUCE & SELL DIRECTLY (2026-11-16) ---
@@ -1078,10 +1085,20 @@ export function OrdersView({
           setFormError('Please enter the outsourced vehicle number.');
           return;
         }
-      } else if (!formVehicleId || !registeredVehicles.some((v) => v.id === formVehicleId)) {
-        setVehPickerOpen(true);
-        setFormError('Please attach a fleet vehicle or switch to an outsourced vehicle — sales orders always carry a dispatch trip.');
-        return;
+      } else {
+        const attachedVeh = registeredVehicles.find((v) => v.id === formVehicleId);
+        if (!attachedVeh) {
+          setVehPickerOpen(true);
+          setFormError('Please attach a fleet vehicle or switch to an outsourced vehicle — sales orders always carry a dispatch trip.');
+          return;
+        }
+        // DRIVER MAPPING IS COMPULSORY (2026-11-30): the dispatch vehicle must
+        // carry a mapped driver (its trip slip and the driver's ledger flow on)
+        if (!attachedVeh.currentDriverId) {
+          setVehPickerOpen(true);
+          setFormError(`Vehicle ${attachedVeh.vehicleNo} has no driver mapped — map a driver under Logistics → Vehicles & Machinery, or attach a driver-mapped vehicle.`);
+          return;
+        }
       }
     }
 
@@ -2601,19 +2618,20 @@ export function OrdersView({
                         >
                           {(() => {
                             const q = vehPickerQuery.trim().toLowerCase();
-                            const matches = registeredVehicles
+                            // Only DRIVER-MAPPED vehicles are attachable to a
+                            // sales order (2026-11-30) — the rest never list.
+                            const matches = dispatchableVehicles
                               .filter((v) =>
                                 !q ||
                                 v.vehicleNo.toLowerCase().includes(q) ||
                                 v.type.toLowerCase().includes(q) ||
-                                (v.currentDriverName || '').toLowerCase().includes(q))
-                              .sort((a, b) => (a.currentDriverName ? 0 : 1) - (b.currentDriverName ? 0 : 1));
+                                (v.currentDriverName || '').toLowerCase().includes(q));
                             if (matches.length === 0 && !/out|market|hire|ext|third/.test(q)) {
                               return (
                                 <div className="p-4 text-center">
-                                  <p className="text-xs font-bold text-[var(--color-on-surface)]">No vehicles found</p>
+                                  <p className="text-xs font-bold text-[var(--color-on-surface)]">No driver-mapped vehicles found</p>
                                   <p className="text-[10px] text-[var(--color-on-surface-variant)] mt-0.5">
-                                    Register one under Logistics → Vehicles & Machinery, or choose the Outsourced option.
+                                    Map a driver to a vehicle under Logistics → Vehicles & Machinery, or choose the Outsourced option.
                                   </p>
                                 </div>
                               );
@@ -2673,10 +2691,10 @@ export function OrdersView({
                           })()}
                         </div>
                       )}
-                      {/* Outsourced tip when no fleet vehicles are registered */}
-                      {registeredVehicles.length === 0 && (
+                      {/* Outsourced tip when no driver-mapped vehicles exist */}
+                      {dispatchableVehicles.length === 0 && (
                         <p className="text-[10px] text-[var(--color-error)] mt-1">
-                          No fleet vehicles registered yet — open the picker and choose the Outsourced option to type a vehicle number, or add one under Logistics → Vehicles & Machinery.
+                          No driver-mapped vehicles yet — map a driver under Logistics → Vehicles & Machinery, or open the picker and choose the Outsourced option to type a vehicle number.
                         </p>
                       )}
                     </div>

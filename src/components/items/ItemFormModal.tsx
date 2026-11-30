@@ -116,11 +116,6 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     return [];
   };
   const [formLocations, setFormLocations] = useState<FormLocationEntry[]>(getInitialLocations);
-  const [openingStockPrice, setOpeningStockPrice] = useState(
-    initialItem && initialItem.openingStockPrice !== undefined
-      ? String(initialItem.openingStockPrice)
-      : (initialItem?.purchasePrice ? String(initialItem.purchasePrice) : '')
-  );
   const [openingStockDate, setOpeningStockDate] = useState(
     initialItem?.openingStockDate || new Date().toISOString().split('T')[0]
   );
@@ -134,14 +129,21 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   })();
   const dieselRateNum = Number(dieselRateDefault) > 0 ? Number(dieselRateDefault) : 0;
 
-  // Add / remove location rows — locations must exist in the master first
+  // Add / remove location rows — locations must exist in the master first.
+  // LOCATION UNIQUENESS (user rule): each master location may appear ONCE per
+  // item. A master location not yet attached (unused) must exist to add a row —
+  // when every location is already on the item the Add button disables itself;
+  // no row with a repeated location can ever be seeded.
+  const unusedLocations = locations.filter(
+    (l) => !formLocations.some((fl) => fl.locationId === l.id)
+  );
   const handleAddLocationRow = () => {
     if (locations.length === 0) {
       if (onOpenLocations) onOpenLocations();
       return;
     }
-    const usedIds = new Set(formLocations.map((l) => l.locationId).filter(Boolean));
-    const nextAvailable = locations.find((l) => !usedIds.has(l.id)) || locations[0];
+    const nextAvailable = unusedLocations[0];
+    if (!nextAvailable) return; // every master location is already attached
     setFormLocations([
       ...formLocations,
       {
@@ -154,10 +156,9 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     ]);
   };
 
-  // Opening valuation preview (create path: opening stock × opening price)
+  // Opening valuation preview (create path: opening stock × purchase price)
   const totalOpeningStock = formLocations.reduce((sum, l) => sum + (parseFloat(l.openingStock) || 0), 0);
   const totalMinStock = formLocations.reduce((sum, l) => sum + (parseFloat(l.minStockLevel) || 0), 0);
-  const openingValuation = totalOpeningStock * (parseFloat(openingStockPrice) || 0);
   // Edit path: the buckets keep their LIVE stock — the item total never
   // changes through this form (stock movements own that).
   const totalLiveStock = formLocations.reduce((sum, l) => sum + (Number(l.liveStock ?? 0)), 0);
@@ -278,11 +279,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         ...(initialItem
           ? {}
           : {
-              openingStockPrice: isDieselProduct && dieselRateNum > 0 ? dieselRateNum : (parseFloat(openingStockPrice) || undefined),
               openingStockDate: openingStockDate || undefined,
-              ...(isDieselProduct
-                ? (dieselRateNum > 0 ? { purchasePrice: dieselRateNum } : {})
-                : (parseFloat(openingStockPrice) > 0 ? { purchasePrice: parseFloat(openingStockPrice) } : {})),
             }),
       } : {};
 
@@ -604,7 +601,17 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 <button
                   type="button"
                   onClick={handleAddLocationRow}
-                  className="text-[11px] font-bold text-[var(--color-primary)] hover:underline flex items-center gap-1"
+                  disabled={locations.length > 0 && unusedLocations.length === 0}
+                  title={
+                    locations.length > 0 && unusedLocations.length === 0
+                      ? 'Every storage location is already assigned to this item'
+                      : undefined
+                  }
+                  className={`text-[11px] font-bold flex items-center gap-1 ${
+                    locations.length > 0 && unusedLocations.length === 0
+                      ? 'text-[var(--color-on-surface-variant)] opacity-50 cursor-not-allowed'
+                      : 'text-[var(--color-primary)] hover:underline'
+                  }`}
                 >
                   <Plus className="w-3.5 h-3.5" /> Add Location
                 </button>
@@ -706,32 +713,6 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-semibold text-[var(--color-on-surface-variant)] mb-1">Opening Stock Cost ({currencySymbol})</label>
-                    {isDieselProduct ? (
-                      <>
-                        <input
-                          type="text"
-                          readOnly
-                          value={dieselRateStr ? `${currencySymbol}${dieselRateNum.toLocaleString('en-IN')} / ${unit || 'L'} (fixed)` : 'Set diesel_rate in Settings'}
-                          className={`w-full px-4 py-2 border rounded-full text-xs font-mono font-bold ${dieselRateStr ? 'bg-[var(--color-surface-container-highest)] border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)]' : 'bg-[var(--color-error-container)]/40 border-[var(--color-error)]/40 text-[var(--color-on-surface-variant)]'} cursor-not-allowed focus:outline-none`}
-                        />
-                        <p className="text-[10px] font-semibold text-[var(--color-on-surface-variant)] mt-1">
-                          Opening stock values diesel at the global diesel rate.
-                        </p>
-                      </>
-                    ) : (
-                      <input
-                        type="number"
-                        step="any"
-                        min="0"
-                        placeholder="e.g. 85 per unit"
-                        value={openingStockPrice}
-                        onChange={(e) => setOpeningStockPrice(e.target.value)}
-                        className="w-full px-4 py-2 bg-[var(--color-surface-container-lowest)] border border-[var(--color-outline-variant)] rounded-full text-xs font-bold text-[var(--color-on-surface)] focus:outline-none"
-                      />
-                    )}
-                  </div>
-                  <div>
                     <label className="block text-xs font-semibold text-[var(--color-on-surface-variant)] mb-1">Opening Stock Date</label>
                     <input
                       type="date"
@@ -742,7 +723,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   </div>
                   <p className="sm:col-span-2 text-[11px] font-semibold text-[var(--color-on-surface-variant)]">
                     {totalOpeningStock > 0
-                      ? `Opening valuation: ${totalOpeningStock.toLocaleString('en-IN')} × ${currencySymbol}${(isDieselProduct && dieselRateNum > 0 ? dieselRateNum : (parseFloat(openingStockPrice) || 0)).toLocaleString('en-IN')} = ${currencySymbol}${(totalOpeningStock * (isDieselProduct && dieselRateNum > 0 ? dieselRateNum : (parseFloat(openingStockPrice) || 0))).toLocaleString('en-IN')}`
+                      ? `Opening valuation: ${totalOpeningStock.toLocaleString('en-IN')} × ${currencySymbol}${(isDieselProduct && dieselRateNum > 0 ? dieselRateNum : (parseFloat(purchasePrice) || 0)).toLocaleString('en-IN')} = ${currencySymbol}${(totalOpeningStock * (isDieselProduct && dieselRateNum > 0 ? dieselRateNum : (parseFloat(purchasePrice) || 0))).toLocaleString('en-IN')}`
                       : 'Opening stock optional — receive stock later via GRN or Stock Adjustment.'}
                   </p>
                 </div>

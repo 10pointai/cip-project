@@ -333,7 +333,7 @@ stockAdjustmentsRouter.delete('/:id', requirePermission('manage_inventory'), asy
       if (err instanceof ScopeError) return res.status(403).json({ success: false, error: err.message });
       throw err;
     }
-    const success = serverDb.deleteStockAdjustment(req.params.id);
+    const success = serverDb.deleteStockAdjustment(req.params.id, actingUserId(req));
     if (!success) {
       return res.status(404).json({ success: false, error: 'Stock adjustment not found' });
     }

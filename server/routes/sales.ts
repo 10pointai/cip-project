@@ -197,9 +197,9 @@ saleInvoicesRouter.delete('/:id', requirePermission(INV_PERMISSION), async (req:
 });
 
 // DELETE /api/sales/:id
-salesRouter.delete('/:id', requirePermission('manage_sales'), async (req: Request, res: Response) => {
+salesRouter.delete('/:id', requirePermission('manage_sales'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const success = await deleteSaleDirect(req.params.id);
+    const success = await deleteSaleDirect(req.params.id, actingUserId(req));
     if (!success) {
       return res.status(404).json({ success: false, error: 'Sale not found' });
     }

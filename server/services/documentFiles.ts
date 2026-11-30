@@ -2,9 +2,13 @@ import { CopyObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getS3Client, getS3BucketName, getS3Region } from './storage';
 
 /**
- * Server-side S3 object LIFECYCLE for the order-documents key structure:
- *   existing order  →  <Sale|Purchase>/<orderId>/<uuid4>.<ext>   (final at upload)
- *   staged upload   →  Pending/<uuid4>.<ext>                     (moved on link)
+ * Server-side S3 object LIFECYCLE for the order-documents key structure
+ * (2026-11-27: every freshly built key is namespaced by APP_ENV — Staging/
+ * or Production/ — via applyS3EnvironmentFolder in storage.ts):
+ *   existing order  →  <env>/<Sale|Purchase>/.../<uuid4>.<ext>  (final)
+ *   staged upload   →  <env>/Pending/<uuid4>.<ext>              (moved on link)
+ * Legacy objects stored before the prefix keep their stored keys until
+ * linked (a Pending move relocates them under the current-generation key).
  *
  * "Moved on link": when the order is created/the document is linked, the
  * Pending object is COPIED into the final key (CopyObject — server-to-server,

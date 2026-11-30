@@ -49,6 +49,33 @@ export function isS3Configured(): boolean {
   );
 }
 
+/**
+ * ENVIRONMENT KEY PREFIX (2026-11-27, user directive): every uploaded S3 key
+ * is namespaced by environment — `Staging/<...>` when AZURE_MYSQL_USE_STAGING
+ * is exactly "true", `Production/<...>` otherwise. This is the SAME flag that
+ * switches the MySQL pool to the staging database (mysql/connection.ts), so
+ * the bucket namespace and the database always agree, and one flag drives
+ * BOTH the upload presign and the Pending→final move — the two halves of the
+ * key lifecycle can never disagree.
+ */
+export function getS3EnvironmentFolder(): 'Staging' | 'Production' {
+  return process.env.AZURE_MYSQL_USE_STAGING === 'true'
+    ? 'Staging'
+    : 'Production';
+}
+
+/**
+ * Prepends the environment folder to an S3 key — idempotent: a key already
+ * carrying the (or the other) environment folder passes through untouched,
+ * so double-prefixing is impossible no matter which layer applies it first.
+ * Legacy keys uploaded before this rule keep their paths only where they
+ * were stored as-is — this helper is applied ONLY to freshly built keys.
+ */
+export function applyS3EnvironmentFolder(key: string): string {
+  const clean = key.replace(/^\/+/, '');
+  return /^(Staging|Production)\//.test(clean) ? clean : `${getS3EnvironmentFolder()}/${clean}`;
+}
+
 export function isCloudStorageConfigured(): boolean {
   return isS3Configured();
 }
@@ -174,8 +201,11 @@ export async function generatePresignedUploadUrl(
     return null;
   }
 
-  // Clean the S3 object key
-  const cleanKey = filePath.startsWith('/') ? filePath.slice(1) : filePath;
+  // Clean the S3 object key, then namespace it by environment (Staging/ or
+  // Production/ — user directive 2026-11-27). The PREFIXED key flows back in
+  // the response (`key` + `publicUrl`), so the caller persists exactly where
+  // the object lives — clients never build the prefix themselves.
+  const cleanKey = applyS3EnvironmentFolder(filePath.startsWith('/') ? filePath.slice(1) : filePath);
 
   try {
     const command = new PutObjectCommand({

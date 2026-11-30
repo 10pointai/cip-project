@@ -76,7 +76,8 @@ const docIdOfMovement = (mov: StockMovementLog): string => {
  * cloudStore tick, so a saved movement shows up in place.
  */
 export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit }: ItemDetailPageProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'movements' | 'documents'>('overview');
+  // User rule: landing on the item profile opens the Movements tab first.
+  const [activeTab, setActiveTab] = useState<'overview' | 'movements' | 'documents'>('movements');
 
   const isProduct = item.type === 'product';
   const costPrice = item.openingStockPrice || item.purchasePrice || 0;
@@ -120,9 +121,11 @@ export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit 
     return true;
   });
 
+  // TAB ORDER (user rule): Movements is the working surface of the item
+  // profile — it leads the strip and is the tab the page opens on.
   const TABS: Array<{ id: 'overview' | 'movements' | 'documents'; label: string; icon: any; count?: string }> = [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'movements', label: 'Movements', icon: Warehouse, count: String(movements.length) },
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'documents', label: 'Documents', icon: Paperclip },
   ];
 
@@ -383,16 +386,15 @@ export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit 
             </p>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left min-w-[1140px] border-collapse">
+              <table className="w-full text-left min-w-[960px] border-collapse">
                 <thead>
                   <tr className="text-[9px] uppercase tracking-wider text-[var(--color-on-surface-variant)] border-b border-[var(--color-outline-variant)]/50 bg-[var(--color-surface-container)]">
                     <th className="py-2 px-4">Doc &amp; Ref</th>
                     <th className="py-2 px-3">Stage</th>
                     <th className="py-2 px-3">Party / Source</th>
+                    <th className="py-2 px-3">Created By</th>
                     <th className="py-2 px-3">Location</th>
                     <th className="py-2 px-3 text-right">In / Out</th>
-                    <th className="py-2 px-3 text-right">Rate ({currencySymbol})</th>
-                    <th className="py-2 px-3 text-right">Value ({currencySymbol})</th>
                     <th className="py-2 px-4 text-right">Balance After</th>
                   </tr>
                 </thead>
@@ -448,6 +450,14 @@ export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit 
                               </span>
                             )}
                           </td>
+                          {/* Created By — the user responsible for the entry
+                              (server-stamped FK; name resolved live). Engine/
+                              backfill rows show '—' per the done-by rule. */}
+                          <td className="py-2.5 px-3">
+                            <span className="font-semibold text-[var(--color-on-surface)] block max-w-[130px] truncate" title={mov.createdByName}>
+                              {mov.createdByName || '—'}
+                            </span>
+                          </td>
                           {/* Location — where the qty left/landed; the ledger
                               row resolves the name server-side by JOIN
                               (falls back to the item's breakdown by FK).
@@ -482,12 +492,6 @@ export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit 
                             <span className={isAddition ? 'text-[var(--color-success)]' : 'text-[var(--color-error)]'}>
                               {isAddition ? '+' : ''}{Number(mov.quantity).toLocaleString('en-IN')} {item.unit}
                             </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-[var(--color-on-surface-variant)]">
-                            {mov.rate ? Number(mov.rate).toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '—'}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-[var(--color-on-surface-variant)]">
-                            {mov.movementValue ? Number(mov.movementValue).toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '—'}
                           </td>
                           <td className="py-2.5 px-4 text-right font-bold text-[var(--color-on-surface)] whitespace-nowrap">
                             {Number(mov.balanceAfter).toLocaleString('en-IN')} {item.unit}

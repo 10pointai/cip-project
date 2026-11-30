@@ -117,9 +117,9 @@ logisticsRouter.put('/expenses/:id', requirePermission('manage_fleet'), async (r
       .json({ success: false, error: err.message });
   }
 });
-logisticsRouter.delete('/expenses/:id', requirePermission('manage_fleet'), async (req, res) => {
+logisticsRouter.delete('/expenses/:id', requirePermission('manage_fleet'), async (req: AuthenticatedRequest, res) => {
   try {
-    res.json({ success: serverDb.deleteVehicleExpenseEntry(req.params.id) });
+    res.json({ success: serverDb.deleteVehicleExpenseEntry(req.params.id, req.user?.id) });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }

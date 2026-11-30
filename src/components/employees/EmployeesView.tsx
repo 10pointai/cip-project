@@ -91,8 +91,6 @@ export function EmployeesView({ focusEmployeeId, onFocusHandled, onProfileBack }
   const [formEmpUpi, setFormEmpUpi] = useState('');
   const [formEmpNameOnAccount, setFormEmpNameOnAccount] = useState('');
   const [formEmpStatus, setFormEmpStatus] = useState<'active' | 'inactive'>('active');
-  const [formEmpInTime, setFormEmpInTime] = useState('');
-  const [formEmpOutTime, setFormEmpOutTime] = useState('');
   // Ledger opening balance — CREATE mode only: a POSITIVE amount plus the
   // employer's sign choice (+ = company owes the employee, − = employee owes)
   const [formEmpOpeningAmount, setFormEmpOpeningAmount] = useState('');
@@ -143,8 +141,6 @@ export function EmployeesView({ focusEmployeeId, onFocusHandled, onProfileBack }
       setFormEmpUpi(emp.upiAddress || '');
       setFormEmpNameOnAccount(emp.nameOnAccount || '');
       setFormEmpStatus(emp.status);
-      setFormEmpInTime(emp.defaultInTime || '');
-      setFormEmpOutTime(emp.defaultOutTime || '');
       setFormEmpOpeningAmount('');
     } else {
       setEditingEmployee(null);
@@ -162,8 +158,6 @@ export function EmployeesView({ focusEmployeeId, onFocusHandled, onProfileBack }
       setFormEmpUpi('');
       setFormEmpNameOnAccount('');
       setFormEmpStatus('active');
-      setFormEmpInTime('');
-      setFormEmpOutTime('');
       setFormEmpOpeningAmount('');
       setFormEmpOpeningOwesEmp(true);
     }
@@ -193,8 +187,6 @@ export function EmployeesView({ focusEmployeeId, onFocusHandled, onProfileBack }
       bankIFSC: formEmpBankIFSC || undefined,
       upiAddress: formEmpUpi || undefined,
       nameOnAccount: formEmpNameOnAccount || undefined,
-      defaultInTime: formEmpInTime || undefined,
-      defaultOutTime: formEmpOutTime || undefined,
       // Ledger opening balance (create mode) — amount is typed positive and
       // the sign toggle decides who it stands against
       ...(editingEmployee
@@ -561,26 +553,6 @@ export function EmployeesView({ focusEmployeeId, onFocusHandled, onProfileBack }
                     <option value="active">Active On Duty</option>
                     <option value="inactive">Suspended / Decommissioned</option>
                   </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-[var(--color-on-surface-variant)] mb-1">In Time</label>
-                  <input
-                    type="time"
-                    value={formEmpInTime}
-                    onChange={(e) => setFormEmpInTime(e.target.value)}
-                    className="w-full text-xs p-2.5 bg-[var(--color-surface-container-high)] text-[var(--color-on-surface)] rounded-lg border border-transparent focus:border-[var(--color-primary)] focus:bg-[var(--color-surface-container-lowest)] outline-hidden font-bold"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-[var(--color-on-surface-variant)] mb-1">Out Time</label>
-                  <input
-                    type="time"
-                    value={formEmpOutTime}
-                    onChange={(e) => setFormEmpOutTime(e.target.value)}
-                    className="w-full text-xs p-2.5 bg-[var(--color-surface-container-high)] text-[var(--color-on-surface)] rounded-lg border border-transparent focus:border-[var(--color-primary)] focus:bg-[var(--color-surface-container-lowest)] outline-hidden font-bold"
-                  />
                 </div>
               </div>
 

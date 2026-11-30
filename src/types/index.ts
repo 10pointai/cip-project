@@ -261,6 +261,11 @@ export interface StockMovementLog {
   locationName?: string; // display resolved with a JOIN at read time
   sourcePartyOrBatch?: string;
   notes?: string;
+  // DONE-BY AUDIT (2026-11-27): the user FK the ledger row was stamped with
+  // at write time; the display name is a live view of the users master
+  // resolved at read time (engine/backfill rows stay unstamped).
+  createdById?: string;
+  createdByName?: string;
 }
 
 export interface ItemLocationStock {
@@ -825,6 +830,10 @@ export interface VehicleEmiDetails {
   loanAccountNumber?: string; // e.g. "LN-CV-89210"
   monthlyEmiAmount?: number; // e.g. 42500
   emiDueDay?: number; // Day of month 1 - 31 (e.g. 10)
+  /** YYYY-MM-DD — the day this loan config was saved. The auto-debit cron
+   *  NEVER posts an EMI whose due date falls before it (a loan attached on
+   *  the 15th doesn't back-deduct this month's 10th). */
+  emiActivatedOn?: string;
   loanStartDate?: string; // YYYY-MM-DD
   loanEndDate?: string; // YYYY-MM-DD
   totalLoanAmount?: number; // e.g. 2400000

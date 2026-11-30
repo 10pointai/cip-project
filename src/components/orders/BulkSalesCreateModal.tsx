@@ -36,6 +36,9 @@ interface BulkItemLine {
   quantity: string;
   rate: string;
   gstRate: string;
+  /** Stock location the line dispatches (deducts) FROM — defaults to the
+   *  item's first assigned location; the picker chooses any assigned one */
+  locationName?: string;
   /** PRODUCE & SELL DIRECTLY: a run bound to the eventual sale makes this
    *  line's output (never enters stock) */
   produceDirect?: boolean;
@@ -185,6 +188,14 @@ export function BulkSalesCreateModal({
     }
   }, [isOpen]);
 
+  // Driver-mapped vehicles ONLY (2026-11-30 client rule): a sales order's
+  // dispatch vehicle must carry a mapped driver — unmapped trucks never
+  // appear in the list and the batch save refuses them.
+  const mappedFleetVehicles = useMemo(
+    () => fleetVehicles.filter((v) => !!v.currentDriverId),
+    [fleetVehicles]
+  );
+
   // --- PRODUCE & SELL DIRECTLY (2026-11-16) — same semantics as the single-
   // create form: the recipe resolves to the item's ONE batch mix (one active
   // recipe per output item is strict), the run quantity stays locked to the
@@ -233,6 +244,27 @@ export function BulkSalesCreateModal({
       seen.add(n.toLowerCase());
       return true;
     });
+  };
+
+  /** Assigned locations of an item WITH their per-bucket stock (deduped) —
+   *  the dispatch-location picker's data (same shape the single-create form
+   *  builds from the item master). */
+  const itemLocationsWithStock = (item?: Item): Array<{ locationName: string; currentStock: number }> => {
+    if (!item) return [];
+    const raw = item.locations && item.locations.length > 0
+      ? item.locations
+      : (item.stockLocation
+          ? item.stockLocation.split(',').map((s) => ({ locationName: s.trim(), currentStock: item.currentStock || 0 }))
+          : []);
+    const seen = new Set<string>();
+    const out: Array<{ locationName: string; currentStock: number }> = [];
+    for (const l of raw) {
+      const n = l.locationName?.trim();
+      if (!n || seen.has(n.toLowerCase())) continue;
+      seen.add(n.toLowerCase());
+      out.push({ locationName: n, currentStock: Number((l as any).currentStock) || 0 });
+    }
+    return out;
   };
 
   const toggleLineProduce = (doc: BulkDoc, line: BulkItemLine) => {
@@ -368,6 +400,9 @@ export function BulkSalesCreateModal({
         patch.rate = String(prod.salePrice ?? 0);
         patch.gstRate = String(prod.taxRateGst ?? 0);
       }
+      // Dispatch location defaults to the item's first assigned bucket (the
+      // same rule as the single-create form) — selectable per line.
+      patch.locationName = itemLocationsWithStock(prod)[0]?.locationName;
       // Produce-direct DEFAULTS ON when the item has its own recipe (user
       // directive 2026-11-19, matching the sale order form); a recipe-less
       // item drops the toggle (the server refuses recipe-less produce lines
@@ -569,9 +604,17 @@ export function BulkSalesCreateModal({
           setError(`Document ${i + 1} (${num}): Enter the outsourced vehicle number.`);
           return;
         }
-      } else if (!doc.vehicleId || !fleetVehicles.some((v) => v.id === doc.vehicleId)) {
-        setError(`Document ${i + 1} (${num}): Attach a fleet vehicle or mark the vehicle as Outsourced — sales orders always carry a dispatch trip.`);
-        return;
+      } else {
+        const attachedVeh = fleetVehicles.find((v) => v.id === doc.vehicleId);
+        if (!attachedVeh) {
+          setError(`Document ${i + 1} (${num}): Attach a fleet vehicle or mark the vehicle as Outsourced — sales orders always carry a dispatch trip.`);
+          return;
+        }
+        // DRIVER MAPPING IS COMPULSORY (2026-11-30)
+        if (!attachedVeh.currentDriverId) {
+          setError(`Document ${i + 1} (${num}): Vehicle ${attachedVeh.vehicleNo} has no driver mapped — map a driver under Logistics → Vehicles & Machinery, or attach a driver-mapped vehicle.`);
+          return;
+        }
       }
       }
       const validLines = doc.items.filter((l) => l.itemId && Number(l.quantity) > 0 && Number(l.rate) > 0);
@@ -640,7 +683,10 @@ export function BulkSalesCreateModal({
             quantity: Number(line.quantity),
             rate: Number(line.rate),
             gstRate: Number(line.gstRate) || 0,
-            locationName: prodLocs[0]?.locationName || undefined,
+            // Dispatch location: the picked line location wins; an unset one
+            // falls back to the item's first assigned bucket (the server
+            // resolves it to the FK id and deducts THAT location's stock)
+            locationName: (line.locationName?.trim() || prodLocs[0]?.locationName) || undefined,
             produceDirect: runMix ? true : undefined,
             production: runMix
               ? {
@@ -762,7 +808,7 @@ export function BulkSalesCreateModal({
               its document-level columns spanning them */}
           <div className="border border-[var(--color-outline-variant)] rounded-2xl bg-[var(--color-surface-container)] overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left min-w-[3730px]">
+              <table className="w-full text-left min-w-[3930px]">
                 <thead>
                   <tr className="bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)] font-bold text-[11px] uppercase border-b border-[var(--color-outline-variant)]">
                     <th className="py-2.5 px-2 w-12 text-center">#</th>
@@ -773,6 +819,7 @@ export function BulkSalesCreateModal({
                     <th className="py-2.5 px-3 min-w-[320px]">Item / Product</th>
                     <th className="py-2.5 px-2 w-20 text-center">Produce</th>
                     <th className="py-2.5 px-2 w-16"></th>
+                    <th className="py-2.5 px-3 min-w-[200px]">Location</th>
                     <th className="py-2.5 px-3 w-40">Qty</th>
                     <th className="py-2.5 px-3 w-44">Rate ({settings.currency?.symbol || '₹'})</th>
                     <th className="py-2.5 px-3 w-36">GST</th>
@@ -976,6 +1023,48 @@ export function BulkSalesCreateModal({
                               </button>
                             </div>
                           </td>
+                          {/* Dispatch location — the item bucket this line's
+                              qty deducts from at the money stage (the same
+                              picker as the single-create form, per-location
+                              availability shown; produce-direct & asset lines
+                              post no yard dispatch → plain "—" */}
+                          <td className="py-1.5 px-3">
+                            {(() => {
+                              if (!lineProd || itemUnmatched) {
+                                return <SearchableSelect value="" onChange={() => {}} disabledText="-- Select Item First --" />;
+                              }
+                              if (lineMix || isBulkAssetLine(line.itemId)) {
+                                return <span className="text-[11px] font-semibold text-[var(--color-on-surface-variant)]">—</span>;
+                              }
+                              const locs = itemLocationsWithStock(lineProd);
+                              if (locs.length === 0) {
+                                return <SearchableSelect value="" onChange={() => {}} disabledText="No location added" />;
+                              }
+                              const chosenName = line.locationName || locs[0].locationName;
+                              const chosenLoc = locs.find((l) => l.locationName === chosenName) || locs[0];
+                              const insufficient = Number(line.quantity) > Number(chosenLoc.currentStock || 0);
+                              return (
+                                <>
+                                  <SearchableSelect
+                                    value={chosenName}
+                                    onChange={(v) => patchLine(doc.id, line.id, { locationName: v })}
+                                    placeholder="Type location name..."
+                                    closedDisplay={`${chosenLoc.locationName} · Avail: ${chosenLoc.currentStock ?? 0} ${lineProd.unit}`}
+                                    options={locs.map((loc) => ({
+                                      value: loc.locationName,
+                                      label: loc.locationName,
+                                      sub: `Avail: ${loc.currentStock ?? 0} ${lineProd.unit}`,
+                                    }))}
+                                  />
+                                  {insufficient && (
+                                    <p className="text-[10px] text-[var(--color-error)] font-bold mt-0.5">
+                                      ⚠️ Stock at {chosenLoc.locationName} ({chosenLoc.currentStock} {lineProd.unit}) is less than order qty
+                                    </p>
+                                  )}
+                                </>
+                              );
+                            })()}
+                          </td>
                           <td className="py-1.5 px-3">
                             <div className="flex items-center gap-1">
                               <input
@@ -1077,7 +1166,7 @@ export function BulkSalesCreateModal({
                                       })()}
                                       options={[
                                         { value: '__out__', label: 'Outsourced — type number', sub: '' },
-                                        ...fleetVehicles.map((v) => ({
+                                        ...mappedFleetVehicles.map((v) => ({
                                           value: v.id,
                                           label: v.vehicleNo,
                                           sub: `${v.type.toUpperCase()}${v.costPerKm !== undefined ? ` • ₹${v.costPerKm}/km` : ''}${v.currentDriverName ? ` • ${v.currentDriverName}` : ''}`,
@@ -1222,11 +1311,12 @@ export function BulkSalesCreateModal({
 
                         {/* PRODUCE & SELL DIRECTLY: the run config row —
                             minimum-space ingredient sourcing. It spans ONLY
-                            Item → Qty (the document-level cells already span
-                            the rest) — never stretches under Rate/GST/Amount */}
+                            Item → Qty (incl. the location cell; the doc-level
+                            cells already span the rest) — never stretches
+                            under Rate/GST/Amount */}
                         {lineMix && (
                           <tr>
-                            <td colSpan={4} className="px-3 pb-1.5">
+                            <td colSpan={5} className="px-3 pb-1.5">
                               <table className="table-fixed text-left text-[9px] align-middle">
                                 <colgroup>
                                   <col className="w-20" />

@@ -91,9 +91,9 @@ purchasesRouter.post('/:id/stages', requirePermission('manage_purchases'), async
 });
 
 // DELETE /api/purchases/:id
-purchasesRouter.delete('/:id', requirePermission('manage_purchases'), async (req: Request, res: Response) => {
+purchasesRouter.delete('/:id', requirePermission('manage_purchases'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const success = await deletePurchaseDirect(req.params.id);
+    const success = await deletePurchaseDirect(req.params.id, req.user?.id);
     if (!success) {
       return res.status(404).json({ success: false, error: 'Purchase not found' });
     }

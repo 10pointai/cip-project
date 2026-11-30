@@ -3,6 +3,7 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import bcrypt from 'bcryptjs';
 import { moveS3Object, orderDocumentRoot } from './services/documentFiles';
+import { applyS3EnvironmentFolder } from './services/storage';
 import {
   Party,
   Transaction,
@@ -875,6 +876,14 @@ class ServerLocalDatabase {
       const vehicle = entry ? this.data.vehicles.find((v) => v.id === entry.vehicleId) : undefined;
       return vehicle?.vehicleNo;
     };
+    // DONE-BY AUDIT (2026-11-27): actor names resolve live from the users
+    // master (§2) — mirroring the MySQL ledger's users JOIN.
+    const ledgerCreatorName = (m: StockMovementRecord): string | undefined => {
+      if (!m.createdById) return undefined;
+      const u = (this.data.users || []).find((x) => x.id === m.createdById);
+      const nm = String(u?.fullName || u?.username || '').trim();
+      return nm || undefined;
+    };
     hydrated.movements = ledger.slice(0, 100).map((m) => ({
       id: m.id,
       date: m.date,
@@ -887,6 +896,8 @@ class ServerLocalDatabase {
       referenceNumber: m.referenceNumber,
       sourcePartyOrBatch: m.sourcePartyOrBatch || vehicleNoForMovement(m),
       notes: m.notes,
+      createdById: m.createdById,
+      createdByName: ledgerCreatorName(m),
     }));
     return hydrated;
   }
@@ -1246,7 +1257,7 @@ class ServerLocalDatabase {
     }
   }
 
-  public adjustItemStock(id: string, delta: number, logType: 'purchase_inward' | 'production_output' | 'production_consumed' | 'production_consumed_reversal' | 'sale_dispatch' | 'opening' | 'adjustment_increase' | 'adjustment_decrease' | 'dispatch_reversal' | 'inward_reversal' | 'diesel_issue' | 'diesel_issue_reversal' | 'transfer_out' | 'transfer_in', refNo?: string, notes?: string, locationName?: string, partyId?: string, rate?: number, referenceId?: string): Item {
+  public adjustItemStock(id: string, delta: number, logType: 'purchase_inward' | 'production_output' | 'production_consumed' | 'production_consumed_reversal' | 'sale_dispatch' | 'opening' | 'adjustment_increase' | 'adjustment_decrease' | 'dispatch_reversal' | 'inward_reversal' | 'diesel_issue' | 'diesel_issue_reversal' | 'transfer_out' | 'transfer_in', refNo?: string, notes?: string, locationName?: string, partyId?: string, rate?: number, referenceId?: string, actorId?: string): Item {
     const item = this.findItemRaw(id);
     if (!item) throw new Error(`Item ${id} not found.`);
     // TRACKABLE (asset) items carry NO aggregate stock — their physical units
@@ -1389,6 +1400,9 @@ class ServerLocalDatabase {
       sourcePartyOrBatch: undefined, // resolved via party JOIN on read, never stored by name
       partyId: partyId && partyId !== 'unassigned' ? partyId : undefined,
       notes: notes,
+      // DONE-BY AUDIT (2026-11-27): the user whose action produced this
+      // ledger row — caller-threaded; engine/cron paths leave it unstamped.
+      createdById: actorId || undefined,
     };
     switch (logType) {
       case 'adjustment_increase':
@@ -1793,6 +1807,7 @@ class ServerLocalDatabase {
         undefined,
         undefined,
         newAdj.id,
+        actorId,
       );
       this.adjustItemStock(
         item.id,
@@ -1804,6 +1819,7 @@ class ServerLocalDatabase {
         undefined,
         transferRate > 0 ? transferRate : undefined,
         newAdj.id,
+        actorId,
       );
     } else if (item) {
       this.adjustItemStock(
@@ -1816,7 +1832,9 @@ class ServerLocalDatabase {
         undefined,
         // Actual rate of this event (recorded on the ledger; the valuation
         // engine enters increases at it and consumes decreases at WAC):
-        Number(newAdj.rate) || undefined
+        Number(newAdj.rate) || undefined,
+        undefined,
+        actorId
       );
     }
 
@@ -1826,7 +1844,7 @@ class ServerLocalDatabase {
     return newAdj;
   }
 
-  public deleteStockAdjustment(id: string): boolean {
+  public deleteStockAdjustment(id: string, actorId?: string): boolean {
     if (!this.data.stockAdjustments) return false;
     const idx = this.data.stockAdjustments.findIndex((a) => a.id === id);
     if (idx === -1) return false;
@@ -1847,12 +1865,12 @@ class ServerLocalDatabase {
         this.adjustItemStock(
           item.id, -adj.quantity, 'transfer_out', `REV-${adj.adjustmentNumber}`,
           `Revert stock transfer ${adj.adjustmentNumber} — leaves ${toName || 'destination'}`,
-          toName, undefined, undefined, adj.id,
+          toName, undefined, undefined, adj.id, actorId,
         );
         this.adjustItemStock(
           item.id, adj.quantity, 'transfer_in', `REV-${adj.adjustmentNumber}`,
           `Revert stock transfer ${adj.adjustmentNumber} — returns to ${fromName || 'source'}`,
-          fromName, undefined, inRate, adj.id,
+          fromName, undefined, inRate, adj.id, actorId,
         );
       } catch (e: any) {
         console.error(`[DB] Failed to revert stock transfer ${adj.adjustmentNumber}:`, e.message);
@@ -1879,7 +1897,9 @@ class ServerLocalDatabase {
         `Revert stock adjustment ${adj.adjustmentNumber}`,
         revertLocation,
         undefined,
-        revertRate
+        revertRate,
+        undefined,
+        actorId
       );
     }
 
@@ -2696,7 +2716,8 @@ class ServerLocalDatabase {
           locName,
           sale.partyId,
           undefined, // outward: FIFO blended consumption rate is computed by the funnel
-          sale.id
+          sale.id,
+          actorId
         );
       } catch (e: any) {
         console.error(`[DB] Failed to dispatch item ${li.itemId} for sale ${sale.saleNumber}:`, e.message);
@@ -2768,7 +2789,8 @@ class ServerLocalDatabase {
           locName,
           sale.partyId,
           Number(original.rate) > 0 ? Number(original.rate) : undefined, // re-enter at the consumed FIFO rate
-          sale.id
+          sale.id,
+          actorId
         );
       } catch (e: any) {
         console.error(`[DB] Failed to reverse sale dispatch ${original.id}:`, e.message);
@@ -2825,7 +2847,7 @@ class ServerLocalDatabase {
         unlinked.delete(line.id);
         continue;
       }
-      this.reverseDirectRunConsumption(run, sale);
+      this.reverseDirectRunConsumption(run, sale, actorId);
       // The OUTPUT item's audit trace closes with the run (same ledger-only mode).
       this.postDirectSaleAuditRow(run, sale, false, actorId);
       this.data.productionBatches = (this.data.productionBatches || []).filter((b) => b.id !== run.id);
@@ -2900,7 +2922,7 @@ class ServerLocalDatabase {
    * recorded FIFO rate (a production_consumed_reversal keyed on the original
    * movement id — append-only ledger stays idempotent).
    */
-  private reverseDirectRunConsumption(run: ProductionBatchRun, sale: Sale): void {
+  private reverseDirectRunConsumption(run: ProductionBatchRun, sale: Sale, actorId?: string): void {
     const originals = (this.data.stockMovements || []).filter(
       (m) => m.referenceId === run.id && m.type === 'production_consumed'
     );
@@ -2926,7 +2948,8 @@ class ServerLocalDatabase {
           locName,
           undefined,
           Number(original.rate) > 0 ? Number(original.rate) : undefined, // re-enter at the consumed FIFO rate
-          sale.id
+          sale.id,
+          actorId
         );
       } catch (e: any) {
         console.error(`[DB] Failed to reverse production consumption ${original.id}:`, e.message);
@@ -2938,12 +2961,12 @@ class ServerLocalDatabase {
    * Tear down EVERY production run bound to this sale (sale deletion /
    * cancellation) — consumption reversed at the recorded rates.
    */
-  private removeSaleDirectRuns(sale: Sale, reason: string): void {
+  private removeSaleDirectRuns(sale: Sale, reason: string, actorId?: string): void {
     const runs = (this.data.productionBatches || []).filter((b) => b.saleId === sale.id);
     for (const run of runs) {
-      this.reverseDirectRunConsumption(run, sale);
+      this.reverseDirectRunConsumption(run, sale, actorId);
       // The OUTPUT item's audit trace closes with the run.
-      this.postDirectSaleAuditRow(run, sale, false);
+      this.postDirectSaleAuditRow(run, sale, false, actorId);
       this.data.productionBatches = (this.data.productionBatches || []).filter((b) => b.id !== run.id);
       liveSyncBatch(run, true);
       this.logAudit('DELETE', 'PRODUCTION_BATCH', run.id, `Direct-sale run ${run.batchNumber} removed (${reason} ${sale.saleNumber}) — raw-material consumption reversed`);
@@ -3017,6 +3040,7 @@ class ServerLocalDatabase {
         ? 'Direct sale — output sold straight off the run (never stocked)'
         : `Direct-sale trace closed — run ${run.batchNumber} reversed (sale edit/cancel)`,
       referenceType: 'direct_sale_dispatch',
+      createdById: actorId || undefined,
     };
     this.data.stockMovements.unshift(movement);
     if (isMysqlConfigured()) {
@@ -3033,7 +3057,6 @@ class ServerLocalDatabase {
         ? `Direct-sale ledger trace for ${sale.saleNumber} (run ${run.batchNumber}) — ${qty} ${item.unit} sold off production, audit-only`
         : `Direct-sale ledger trace reversed for ${sale.saleNumber} (run ${run.batchNumber})`
     );
-    void actorId;
   }
 
   /** Boot-time backfill (idempotent): sale-bound runs recorded before the
@@ -3144,7 +3167,7 @@ class ServerLocalDatabase {
     if (live.length > 0) this.save();
   }
 
-  public applyPurchaseInventory(purchase: Purchase, referenceNumber?: string, force = false): boolean {
+  public applyPurchaseInventory(purchase: Purchase, referenceNumber?: string, force = false, actorId?: string): boolean {
     if (purchase.inventoryApplied && !force) return false;
     for (const li of purchase.items || []) {
       const master = this.findItemRaw(li.itemId);
@@ -3171,7 +3194,8 @@ class ServerLocalDatabase {
           locName,
           purchase.partyId,
           Number(li.rate) > 0 ? Number(li.rate) : undefined, // inward enters its lot at the line rate
-          purchase.id
+          purchase.id,
+          actorId
         );
       } catch (e: any) {
         console.error(`[DB] Failed to receive item ${li.itemId} for purchase ${purchase.purchaseNumber}:`, e.message);
@@ -3186,7 +3210,7 @@ class ServerLocalDatabase {
    * the original line rate). Matching key: reversal.referenceNumber = original
    * movement id (reversal must consume that exact lot's cost).
    */
-  public unapplyPurchaseInventory(purchase: Purchase, reason = 'Reversal of goods inward'): void {
+  public unapplyPurchaseInventory(purchase: Purchase, reason = 'Reversal of goods inward', actorId?: string): void {
     const originals = (this.data.stockMovements || []).filter(
       (m) => m.referenceId === purchase.id && m.type === 'purchase_inward'
     );
@@ -3213,7 +3237,8 @@ class ServerLocalDatabase {
           locName,
           purchase.partyId,
           Number(original.rate) > 0 ? Number(original.rate) : undefined,
-          purchase.id
+          purchase.id,
+          actorId
         );
       } catch (e: any) {
         console.error(`[DB] Failed to reverse purchase inward ${original.id}:`, e.message);
@@ -3537,7 +3562,7 @@ class ServerLocalDatabase {
     // A cancelled sale keeps no direct-sale runs — bound runs are removed and
     // their raw-material consumption reversed (runs exist only on live sales).
     if (updates.status === 'cancelled' && !wasCancelled) {
-      this.removeSaleDirectRuns(existing, 'Cancellation of sale');
+      this.removeSaleDirectRuns(existing, 'Cancellation of sale', actorId);
     }
     if (updates.status) existing.status = updates.status;
     existing.status = this.computeSalesStatus(existing);
@@ -3735,7 +3760,7 @@ class ServerLocalDatabase {
     return this.hydrateSale(sale);
   }
 
-  public deleteSale(id: string): boolean {
+  public deleteSale(id: string, actorId?: string): boolean {
     const index = (this.data.sales || []).findIndex((s) => s.id === id);
     if (index === -1) return false;
     const stagesArr = this.data.sales[index].stages || [];
@@ -3747,11 +3772,11 @@ class ServerLocalDatabase {
     }
     const sale = this.data.sales[index];
     if (sale.inventoryApplied) {
-      this.unapplySaleInventory(sale, 'Deletion reversal for sale');
+      this.unapplySaleInventory(sale, 'Deletion reversal for sale', actorId);
       sale.inventoryApplied = false;
     }
     // Bound direct-sale runs go with the sold sale — consumption reversed.
-    this.removeSaleDirectRuns(sale, 'Deletion of sale');
+    this.removeSaleDirectRuns(sale, 'Deletion of sale', actorId);
     if (sale.invoiceVoucherId || sale.settlementVoucherId) {
       // Defensive: an invoice-stage sale is locked, so this is only reachable
       // for API-side settlement data — un-book the vouchers before deleting.
@@ -3914,14 +3939,13 @@ class ServerLocalDatabase {
     // 1. Catch-up inventory: a member that never applied its dispatch
     //    (legacy rows that predate the forced rule) dispatches NOW.
     for (const sale of sales) {
-      // Legacy catch-up dispatch — no session actor is threaded here (the
-      // consolidated invoice posts nothing itself); the units keep whoever
-      // booked them originally.
-      if (!sale.inventoryApplied && this.applySaleInventory(sale, sale.saleNumber, true)) {
+      // Legacy catch-up dispatch — the ledger row stamps THE INVOICE OPERATOR
+      // (the user whose Create-Invoice action triggered the catch-up).
+      if (!sale.inventoryApplied && this.applySaleInventory(sale, sale.saleNumber, true, actorId)) {
         sale.inventoryApplied = true;
         // Produce-&-sell-directly lines: the dispatch stands — their bound
         // runs come to life with the catch-up.
-        this.syncSaleDirectRuns(sale, true);
+        this.syncSaleDirectRuns(sale, true, actorId);
       }
     }
 
@@ -4138,7 +4162,7 @@ class ServerLocalDatabase {
     // Inventory: the goods_receipt is a PERMANENT-ON stage (mirrors the sales
     // invoice) — inward posts here even if the toggle was never enabled at PO.
     if (stageInput.updateInventory || stage.stageType === 'goods_receipt') {
-      if (this.applyPurchaseInventory(purchase, stage.stageNumber)) {
+      if (this.applyPurchaseInventory(purchase, stage.stageNumber, false, actorId)) {
         purchase.inventoryApplied = true;
       }
     }
@@ -4214,8 +4238,8 @@ class ServerLocalDatabase {
       const identical = this.areOrderItemLinesEqual(existing.items, normalized);
       existing.items = normalized;
       if (existing.inventoryApplied && !identical) {
-        this.unapplyPurchaseInventory(existing, 'Edit compensation for purchase');
-        if (this.applyPurchaseInventory(existing, existing.purchaseNumber, true)) {
+        this.unapplyPurchaseInventory(existing, 'Edit compensation for purchase', actorId);
+        if (this.applyPurchaseInventory(existing, existing.purchaseNumber, true, actorId)) {
           existing.inventoryApplied = true;
         } else {
           existing.inventoryApplied = false;
@@ -4239,7 +4263,7 @@ class ServerLocalDatabase {
     // the edit-stage flow shows the Receive Into Stockyard Inventory switch,
     // default OFF — enabled only while the inward has never posted).
     if (updates.updateInventory && !existing.inventoryApplied) {
-      if (this.applyPurchaseInventory(existing, existing.purchaseNumber)) {
+      if (this.applyPurchaseInventory(existing, existing.purchaseNumber, false, actorId)) {
         existing.inventoryApplied = true;
       }
     }
@@ -4267,7 +4291,7 @@ class ServerLocalDatabase {
     }
 
     if (updates.status === 'cancelled' && !wasCancelled && existing.inventoryApplied) {
-      this.unapplyPurchaseInventory(existing, 'Cancellation reversal for purchase');
+      this.unapplyPurchaseInventory(existing, 'Cancellation reversal for purchase', actorId);
       existing.inventoryApplied = false;
     }
     if (updates.status === 'cancelled' && !wasCancelled && (existing.invoiceVoucherId || existing.settlementVoucherId)) {
@@ -4401,12 +4425,12 @@ class ServerLocalDatabase {
     return this.hydratePurchase(purchase);
   }
 
-  public deletePurchase(id: string): boolean {
+  public deletePurchase(id: string, actorId?: string): boolean {
     const index = (this.data.purchases || []).findIndex((p) => p.id === id);
     if (index === -1) return false;
     const purchase = this.data.purchases[index];
     if (purchase.inventoryApplied) {
-      this.unapplyPurchaseInventory(purchase, 'Deletion reversal for purchase');
+      this.unapplyPurchaseInventory(purchase, 'Deletion reversal for purchase', actorId);
       purchase.inventoryApplied = false;
     }
     // SERIALISED lines: deleting the purchase removes its never-moved units.
@@ -5656,7 +5680,7 @@ class ServerLocalDatabase {
 
   /** Post the stock movement for a fill (+litres restore / −litres issue),
    *  keyed on the expense entry (referenceId), at the entry's location. */
-  private postDieselMovement(entryId: string, itemId: string, locationId: string | undefined, litres: number, vehicleNo: string, notes?: string): void {
+  private postDieselMovement(entryId: string, itemId: string, locationId: string | undefined, litres: number, vehicleNo: string, notes?: string, actorId?: string): void {
     if (!(Math.abs(litres) > 0)) return;
     const item = this.findItemRaw(itemId);
     if (!item) throw new Error('The diesel inventory item no longer exists — the fill cannot be posted.');
@@ -5696,6 +5720,7 @@ class ServerLocalDatabase {
       undefined,
       reverseRate,
       entryId,
+      actorId,
     );
   }
 
@@ -5741,7 +5766,7 @@ class ServerLocalDatabase {
       // Stock first (adjustItemStock saves + posts the ledger row) — a failed
       // guard above already aborted before this point; the entry only lands
       // once the movement exists.
-      this.postDieselMovement(entry.id, dieselItem.id, data.dieselLocationId, -dieselLitres, this.data.vehicles.find((v) => v.id === data.vehicleId)?.vehicleNo || 'vehicle');
+      this.postDieselMovement(entry.id, dieselItem.id, data.dieselLocationId, -dieselLitres, this.data.vehicles.find((v) => v.id === data.vehicleId)?.vehicleNo || 'vehicle', undefined, actorId);
     }
     this.data.vehicleExpenseEntries.unshift(entry);
     // The expense amount leaves the linked account's balance (balance stream);
@@ -5836,10 +5861,10 @@ class ServerLocalDatabase {
 
     // Post the settled stock effects (guards already passed).
     if (stockRestore) {
-      this.postDieselMovement(id, stockRestore.itemId, stockRestore.locationId, stockRestore.litres, this.data.vehicles.find((v) => v.id === updated.vehicleId)?.vehicleNo || 'vehicle', 'Diesel fill edited — litres returned to stock');
+      this.postDieselMovement(id, stockRestore.itemId, stockRestore.locationId, stockRestore.litres, this.data.vehicles.find((v) => v.id === updated.vehicleId)?.vehicleNo || 'vehicle', 'Diesel fill edited — litres returned to stock', actorId);
     }
     if (stockIssue) {
-      this.postDieselMovement(id, stockIssue.itemId, stockIssue.locationId, -stockIssue.litres, this.data.vehicles.find((v) => v.id === updated.vehicleId)?.vehicleNo || 'vehicle', 'Diesel fill edited — litres issued from stock');
+      this.postDieselMovement(id, stockIssue.itemId, stockIssue.locationId, -stockIssue.litres, this.data.vehicles.find((v) => v.id === updated.vehicleId)?.vehicleNo || 'vehicle', 'Diesel fill edited — litres issued from stock', actorId);
     }
 
     // Edit-by-delta (vehicle/account/amount change → balance streams); a
@@ -5856,7 +5881,7 @@ class ServerLocalDatabase {
     return updated;
   }
 
-  public deleteVehicleExpenseEntry(id: string): boolean {
+  public deleteVehicleExpenseEntry(id: string, actorId?: string): boolean {
     const idx = (this.data.vehicleExpenseEntries || []).findIndex((e) => e.id === id);
     if (idx === -1) return false;
     const removed = this.data.vehicleExpenseEntries[idx];
@@ -5865,7 +5890,7 @@ class ServerLocalDatabase {
     // location bucket it was issued from (with the ledger reversal keyed on
     // the entry).
     if (removed.dieselItemId && (removed.litres || 0) > 0) {
-      this.postDieselMovement(id, removed.dieselItemId, removed.dieselLocationId, removed.litres!, this.data.vehicles.find((v) => v.id === removed.vehicleId)?.vehicleNo || 'vehicle', 'Diesel fill deleted — litres returned to stock');
+      this.postDieselMovement(id, removed.dieselItemId, removed.dieselLocationId, removed.litres!, this.data.vehicles.find((v) => v.id === removed.vehicleId)?.vehicleNo || 'vehicle', 'Diesel fill deleted — litres returned to stock', actorId);
     }
     // Removing the entry reverses its debit from the account balance.
     if (removed.accountId) this.recalculateAccountBalance(removed.accountId);
@@ -6852,17 +6877,23 @@ class ServerLocalDatabase {
 
   /**
    * S3 MOVE-ON-LINK (user key structure): documents uploaded while creating a
-   * new record live under `Pending/<uuid>.<ext>` because the owner FK id did
-   * not exist yet. The moment they link, each Pending object is
-   * COPIED into `<Sale|Purchase|Party|Inventory>/<ownerId>/<uuid4>.<ext>`
+   * new record live under `<env>/Pending/<uuid>.<ext>` (env = Staging/ or
+   * Production/, user key-structure directive 2026-11-27; legacy rows carry
+   * the bare `Pending/` form) because the owner FK id did not exist yet. The
+   * moment they link, each Pending object is COPIED into
+   * `<env>/<Sale|Purchase|Party|Inventory>/<ownerId>/<uuid4>.<ext>`
    * (server-side CopyObject — no re-upload) and its temp source deleted; the
    * row's s3_key and url then point at the final location. Fire-and-forget
-   * like the other cloud syncs; idempotent (only Pending/* keys participate).
+   * like the other cloud syncs; idempotent (only Pending/* keys participate,
+   * with or without the environment prefix).
    */
   private settlePendingDocumentMoves(kind: DocLinkKind, ownerId: string, documentIds: string[]): void {
     const pendingIds = documentIds.filter((docId) => {
       const doc = (this.data.documents || []).find((d) => d.id === docId);
-      return !!doc && doc.s3Key.startsWith('Pending/');
+      // Pending detection matches BOTH key generations: bare `Pending/<uuid>`
+      // (legacy rows, moved as found) and `<env>/Pending/<uuid>` (keys minted
+      // since the Staging/Production prefix).
+      return !!doc && /(^|\/)Pending\//.test(doc.s3Key);
     });
     if (pendingIds.length === 0) return;
     pendingIds.forEach(async (docId) => {
@@ -6871,7 +6902,11 @@ class ServerLocalDatabase {
         if (!doc) return;
         const dot = doc.s3Key.lastIndexOf('.');
         const ext = dot > -1 ? doc.s3Key.slice(dot) : '';
-        const finalKey = `${orderDocumentRoot(kind)}/${ownerId}/${randomUUID()}${ext}`;
+        // The final key carries the environment prefix (Staging/ or
+        // Production/ — same rule the upload presign applied); the move source
+        // (doc.s3Key) stays untouched — legacy unprefixed objects are moved
+        // FROM where they were stored TO the current-generation location.
+        const finalKey = applyS3EnvironmentFolder(`${orderDocumentRoot(kind)}/${ownerId}/${randomUUID()}${ext}`);
         const moved = await moveS3Object(doc.s3Key, finalKey);
         if (!moved.ok || !moved.publicUrl) {
           console.error(`[DB] Document move to final key failed for ${docId}: ${moved.error}`);

@@ -9,9 +9,10 @@ import { serverDb } from '../db';
  * account:
  *   1. compute the due date for the current (and previous) month — the previous
  *      month covers a server-down day at the month boundary;
- *   2. skip if the loan is closed, the tenure is exhausted, or an entry for
- *      that month already exists (idempotent — running repeatedly never
- *      double-posts);
+ *   2. skip if the loan is closed, the tenure is exhausted, the due date
+ *      predates the loan's activation (emiActivatedOn — past EMIs are never
+ *      auto-deducted), or an entry for that month already exists (idempotent
+ *      — running repeatedly never double-posts);
  *   3. post a `VehicleEmiEntry` (source 'auto') — serverDb.addVehicleEmiEntry
  *      debits the linked cash/bank account's balance through the standard
  *      balance streams and live-syncs the row to `vehicle_emi_entries`.
@@ -75,11 +76,18 @@ export function runDailyEmiCheck(): { checked: number; posted: number } {
     const remaining = emisLeft(vehicle, entries.length);
 
     // Current month + previous month, both idempotent per vehicle-month.
+    // The previous-month lookback exists so a server-down day at a month
+    // boundary never skips an installment — but only for EMIs that were due
+    // AFTER the loan was attached: emiActivatedOn is the hard floor. A loan
+    // saved on the 15th never back-deducts this month's 10th (or any earlier
+    // date) — only upcoming installments post.
+    const activatedOn = emi.emiActivatedOn; // YYYY-MM-DD or undefined (legacy loan — no floor)
     for (let back = 0; back <= 1; back++) {
       const month0 = thisMonth - back;
       const y = thisYear + Math.floor(month0 / 12);
       const m = ((month0 % 12) + 12) % 12;
       const dueDate = dueDateFor(y, m, Number(emi.emiDueDay) || 10);
+      if (activatedOn && dueDate < activatedOn) continue; // predates the loan — never deduct
       if (dueDate > today) continue; // due date hasn't arrived yet this month
       if (entries.some((e) => monthKeyOf(e.date) === `${y}-${String(m + 1).padStart(2, '0')}`)) continue;
       if (remaining <= 0) continue; // tenure exhausted

@@ -288,10 +288,15 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         const [smRows]: [any[], any] = await conn.query(`
           SELECT sm.*, p.name AS party_display,
                  loc.name AS location_display,
-                 veh.registration_number AS vehicle_display
+                 veh.registration_number AS vehicle_display,
+                 u.full_name AS created_by_name,
+                 u.username AS created_by_username
           FROM stock_movements sm
           LEFT JOIN parties p ON p.id = sm.party_id
           LEFT JOIN item_locations loc ON loc.id = sm.location_id
+          -- DONE-BY AUDIT (2026-11-27): ledger actor name is a live view of
+          -- the users master (FK stored on the row, resolved with this JOIN).
+          LEFT JOIN users u ON u.id = sm.created_by_id
           -- Fleet diesel fills: the ledger row's source is the VEHICLE the
           -- fill was issued to (via the vehicle_expense_entries doc it
           -- traces to), joined live so a plate correction propagates.
@@ -320,6 +325,9 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             sourcePartyOrBatch: m.party_display || m.vehicle_display || undefined,
             notes: m.notes || undefined,
             referenceType: m.reference_type || undefined,
+            // DONE-BY AUDIT (2026-11-27): FK only — the sandbox hydrator
+            // resolves the display name live from the users master.
+            createdById: m.created_by_id || undefined,
           } as StockMovementRecord);
           const list = movsByItem.get(m.item_id);
           if (!list) {
@@ -336,6 +344,8 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             referenceNumber: m.reference_number || undefined,
             sourcePartyOrBatch: m.party_display || m.vehicle_display || undefined,
             notes: m.notes || undefined,
+            createdById: m.created_by_id || undefined,
+            createdByName: m.created_by_name || m.created_by_username || undefined,
           });
         }
         for (const item of items) {
@@ -1031,6 +1041,7 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
           loanAccountNumber: v.emi_loan_account_number || undefined,
           monthlyEmiAmount: parseNum(v.emi_amount) || undefined,
           emiDueDay: Number(v.emi_due_day) || undefined,
+          emiActivatedOn: v.emi_activated_on || undefined,
           loanStartDate: v.emi_loan_start_date || undefined,
           loanEndDate: v.emi_loan_end_date || undefined,
           totalLoanAmount: parseNum(v.emi_total_loan_amount) || undefined,
@@ -2402,8 +2413,8 @@ export async function liveSyncVehicle(v: Vehicle, isDelete = false) {
       await pool.query(
         // DONE-BY AUDIT (2026-11-21): actor ids ride the row (§2 — names at read).
         `REPLACE INTO vehicles (id, registration_number, type, capacity_tonnes, tare_weight_kg, status, assigned_driver_id, current_odometer, fuel_capacity_litres, fitness_expiry_date, insurance_expiry_date, insurance_monthly_amount, puc_expiry_date, notes, is_active, created_by_id, updated_by_id, created_at, updated_at,
-          emi_has_emi, emi_financier_name, emi_loan_account_number, emi_amount, emi_due_day, emi_loan_start_date, emi_loan_end_date, emi_total_loan_amount, emi_interest_rate, emi_tenure_months, emi_paid_count, emi_account_id, emi_auto_debit_account, emi_status, emi_last_payment_date, emi_notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          emi_has_emi, emi_financier_name, emi_loan_account_number, emi_amount, emi_due_day, emi_activated_on, emi_loan_start_date, emi_loan_end_date, emi_total_loan_amount, emi_interest_rate, emi_tenure_months, emi_paid_count, emi_account_id, emi_auto_debit_account, emi_status, emi_last_payment_date, emi_notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           v.id,
           v.vehicleNo,
@@ -2430,6 +2441,7 @@ export async function liveSyncVehicle(v: Vehicle, isDelete = false) {
           v.emiDetails?.loanAccountNumber || null,
           v.emiDetails?.monthlyEmiAmount ?? null,
           v.emiDetails?.emiDueDay ?? null,
+          v.emiDetails?.emiActivatedOn || null,
           v.emiDetails?.loanStartDate || null,
           v.emiDetails?.loanEndDate || null,
           v.emiDetails?.totalLoanAmount ?? null,
@@ -3293,10 +3305,12 @@ export async function liveSyncStockMovement(
       `INSERT INTO stock_movements (
         id, item_id, location_id, movement_type, quantity,
         balance_after, rate, movement_value, valuation_rate_after,
-        reference_type, reference_number, reference_id, party_id, notes, movement_date, created_at
+        reference_type, reference_number, reference_id, party_id, notes, movement_date, created_at,
+        created_by_id
       ) VALUES (?, ?, ?, ?, ?,
         ${balanceSql},
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?)`,
       [
         movement.id,
         item.id,
@@ -3314,6 +3328,9 @@ export async function liveSyncStockMovement(
         movement.notes || null,
         movement.date,
         movement.date,
+        // DONE-BY AUDIT (2026-11-27): engine/backfill rows stay NULL — only
+        // user-action callers thread an actorId.
+        (movement.createdById as any) || null,
       ]
     );
 
