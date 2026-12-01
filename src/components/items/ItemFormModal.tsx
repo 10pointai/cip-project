@@ -128,6 +128,11 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     try { return localDb.getAppDefault('diesel_rate'); } catch { return undefined; }
   })();
   const dieselRateNum = Number(dieselRateDefault) > 0 ? Number(dieselRateDefault) : 0;
+  // ID ANCHOR (2026-12-01): the ONE diesel item is registered by id
+  // (app_defaults 'diesel_item_id', Settings → App Defaults).
+  const dieselAnchorId = (() => {
+    try { return (localDb.getAppDefault('diesel_item_id') || '').trim(); } catch { return ''; }
+  })();
 
   // Add / remove location rows — locations must exist in the master first.
   // LOCATION UNIQUENESS (user rule): each master location may appear ONCE per
@@ -165,9 +170,15 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
 
   // DIESEL PRICING LOCK (2026-11-17, user directive): the diesel item has NO
   // procured cost of its own — its purchase/opening cost is FIXED at the
-  // global diesel_rate (app_defaults, Settings → Defaults). The fields lock
-  // as soon as the (new) item's name carries the word "Diesel".
-  const isDieselProduct = isProduct && isDieselItemName(name);
+  // global diesel_rate (app_defaults, Settings → Defaults).
+  // ID ANCHOR (2026-12-01): EDITING the registered diesel item locks by id
+  // (whatever its name); CREATING locks by name ONLY while no anchor exists —
+  // once one is registered, new diesel-named items ("Diesel Tank") are
+  // ordinary products.
+  const isDieselProduct = isProduct && (
+    (initialItem && dieselAnchorId && initialItem.id === dieselAnchorId) ||
+    (!initialItem && !dieselAnchorId && isDieselItemName(name))
+  );
   const dieselRateStr = dieselRateNum > 0 ? String(dieselRateNum) : '';
 
   // CREATE convenience: a product row starts with the first master location

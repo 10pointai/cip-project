@@ -645,7 +645,18 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
 
   // DIESEL FROM INVENTORY (2026-11-17): a fill is issued from the diesel
   // item's per-location stock; the rate is STRICTLY the global diesel_rate.
-  const dieselStockItem = items.filter((i) => i.type !== 'asset' && i.isActive !== false && isDieselItemName(i.name))[0];
+  // ID ANCHOR (2026-12-01): the ONE diesel item resolves by its registered
+  // id (app_defaults 'diesel_item_id') — name-matching only remains the
+  // fallback while no anchor is set ("Diesel Tank" is no longer special).
+  const dieselStockItem = (() => {
+    let anchorId: string | undefined;
+    try { anchorId = localDb.getAppDefault('diesel_item_id'); } catch { anchorId = undefined; }
+    if (anchorId) {
+      const anchored = items.find((i) => i.id === anchorId && i.type !== 'asset' && i.isActive !== false);
+      if (anchored) return anchored;
+    }
+    return items.filter((i) => i.type !== 'asset' && i.isActive !== false && isDieselItemName(i.name))[0];
+  })();
   const globalDieselRate = (() => {
     try { return localDb.getAppDefault('diesel_rate'); } catch { return undefined; }
   })();
@@ -960,12 +971,16 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] text-[var(--color-on-surface-variant)] font-bold uppercase tracking-wider text-[11px]">
-                  {/* Slip No column REMOVED (2026-10-28) — details/thermal ticket keep it */}
-                  <th className="py-3.5 px-4">Date &amp; Time</th>
-                  <th className="py-3.5 px-3 min-w-[100px] max-w-[120px]">RST Number</th>
+                  {/* Column model mirrors the SALES table (2026-12-01): Sale ID,
+                      Sale Stage, Party Name, Materials Ordered — Slip No
+                      REMOVED (2026-10-28, details/thermal ticket keep it) and
+                      the former Date & Time / RST Number columns folded into
+                      the Sale ID cell. Driver lives INSIDE the Vehicle cell. */}
+                  <th className="py-3.5 px-4">Sale ID</th>
+                  <th className="py-3.5 px-3 min-w-[130px]">Sale Stage</th>
+                  <th className="py-3.5 px-3">Party Name</th>
+                  <th className="py-3.5 px-3">Materials Ordered</th>
                   <th className="py-3.5 px-3 min-w-[150px]">Vehicle</th>
-                  <th className="py-3.5 px-3 min-w-[150px]">Driver</th>
-                  <th className="py-3.5 px-3">Party</th>
                   <th className="py-3.5 px-3 text-right">Load (MT)</th>
                   <th className="py-3.5 px-3 text-right">Distance (km)</th>
                   <th className="py-3.5 px-3 text-right">Transport Rate (₹/T-km)</th>
@@ -985,63 +1000,102 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                   </tr>
                 ) : (
                   filteredSlips.map((slip) => {
-                    // The linked sale at render time (drives Party + transport
-                    // columns); the SO button re-resolves FRESH at click time
+                    // The linked sale at render time (drives Sale ID, Stage,
+                    // Party, Materials + transport columns); the ID cell
+                    // re-resolves FRESH at click time from the store
                     const linkedSale = (slip.saleId ? sales.find((s) => s.id === slip.saleId) : undefined) ||
                       (slip.orderNumber ? sales.find((s) => s.saleNumber === slip.orderNumber) : undefined);
-                    // Sale-derived slips open the FULL sale details
-                    // (OrderDetailModal) — resolved at CLICK time from the
-                    // store (saleId FK first, order number as fallback), so
-                    // even a stale list can't dead-end the link
-                    const hasOrderLink = Boolean(slip.saleId || slip.orderNumber);
                     return (
                       <tr
                         key={slip.id}
                         className="hover:bg-[var(--color-surface-container)]/40 transition-colors text-xs text-[var(--color-on-surface)]"
                       >
-                        {/* Slip No cell REMOVED (2026-10-28) — the slip number
-                            still shows on the slip-details modal + ticket */}
-                        <td className="py-3.5 px-3 font-semibold text-[var(--color-on-surface-variant)] whitespace-nowrap">
-                          {slip.date}
-                          <span className="text-[10px] block font-medium">@ {slip.time}</span>
+                        {/* Sale ID — the linked sale's stage document number
+                            (RST 0001 / Quotation … / invoice ref), same
+                            formatting rule as the sales table's first column;
+                            the slip date-time rides beneath it (the former
+                            separate Date & RST columns). */}
+                        <td className="py-3.5 px-4">
+                          {(() => {
+                            const stages = (linkedSale?.stages || []) as any[];
+                            const latestStage = stages.length > 0 ? stages[stages.length - 1] : undefined;
+                            const sn = latestStage?.stageNumber || linkedSale?.saleNumber;
+                            const refNum = linkedSale
+                              ? (latestStage?.stageType === 'sales_order'
+                                  ? (/^\d+$/.test(String(sn || '')) ? `RST ${sn}` : sn)
+                                  : latestStage?.stageType === 'quotation'
+                                    ? `Quotation ${sn}`
+                                    : sn)
+                              : undefined;
+                            return (
+                              <>
+                                {refNum !== undefined ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      // Resolve FRESH from the store at click time (not
+                                      // the render-time list): saleId FK → order number
+                                      const sale = (slip.saleId ? sales.find((s) => s.id === slip.saleId) : undefined) ||
+                                        (slip.orderNumber ? sales.find((s) => s.saleNumber === slip.orderNumber) : undefined);
+                                      if (sale) {
+                                        setViewingOrderSaleId(sale.id);
+                                      } else {
+                                        alert(`RST ${slip.orderNumber || ''} (sales order) isn't loaded yet — try again in a moment.`);
+                                      }
+                                    }}
+                                    className="font-bold text-[var(--color-on-surface)] hover:underline decoration-dotted underline-offset-2 cursor-pointer truncate max-w-[220px] block text-left"
+                                    title={`Open ${refNum} details`}
+                                  >
+                                    {refNum}
+                                  </button>
+                                ) : (
+                                  <span className="font-bold text-[var(--color-on-surface-variant)]">—</span>
+                                )}
+                                <p className="text-[10px] text-[var(--color-on-surface-variant)] mt-0.5 whitespace-nowrap">
+                                  {slip.date}
+                                  <span> @ {slip.time}</span>
+                                </p>
+                              </>
+                            );
+                          })()}
                         </td>
-                        <td className="py-3.5 px-3 min-w-[100px] max-w-[120px]">
-                          {hasOrderLink ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                // Resolve FRESH from the store at click time (not
-                                // the render-time list): saleId FK → order number
-                                const sale = (slip.saleId ? sales.find((s) => s.id === slip.saleId) : undefined) ||
-                                  (slip.orderNumber ? sales.find((s) => s.saleNumber === slip.orderNumber) : undefined);
-                                if (sale) {
-                                  setViewingOrderSaleId(sale.id);
-                                } else {
-                                  alert(`RST ${slip.orderNumber || ''} (sales order) isn't loaded yet — try again in a moment.`);
-                                }
-                              }}
-                              className="font-mono text-[11px] font-black text-[var(--color-primary)] underline decoration-dotted underline-offset-2 hover:opacity-80 cursor-pointer whitespace-nowrap"
-                              title={`Open RST ${slip.orderNumber || ''} details`}
-                            >
-                              {/* RST label only for true bare-serial numbers —
-                                  the sales table's labelling rule, verbatim */}
-                              {slip.orderNumber
-                                ? (/^\d+$/.test(String(slip.orderNumber)) ? `RST ${slip.orderNumber}` : slip.orderNumber)
-                                : '—'}
-                            </button>
-                          ) : (
+
+                        {/* Sale Stage badge — the linked sale's latest stage,
+                            SAME color map as the sales table (quotation
+                            neutral, proforma primary, delivery note tertiary,
+                            sales order / invoice green). Unlinked slips show
+                            '—' with no badge. */}
+                        <td className="py-3.5 px-3">
+                          {linkedSale ? (() => {
+                            const stages = (linkedSale.stages || []) as any[];
+                            const stage = stages.length > 0 ? stages[stages.length - 1].stageType : 'sales_order';
+                            const stageLabels: Record<string, string> = {
+                              quotation: 'Quotation',
+                              sales_order: 'Sales Order',
+                              proforma_invoice: 'Proforma Invoice',
+                              delivery_note: 'Delivery Note',
+                              sales_invoice: 'Sales Invoice',
+                            };
+                            const stageColors: Record<string, string> = {
+                              quotation: 'bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)] border border-[var(--color-outline-variant)]',
+                              sales_order: 'bg-[var(--color-success-container)] text-[var(--color-on-success-container)] border border-[var(--color-success)]/20',
+                              proforma_invoice: 'bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)] border border-[var(--color-primary)]/20',
+                              delivery_note: 'bg-[var(--color-tertiary-container)] text-[var(--color-on-tertiary-container)] border border-[var(--color-tertiary)]/20',
+                              sales_invoice: 'bg-[var(--color-success-container)] text-[var(--color-on-success-container)] border border-[var(--color-success)]/20',
+                            };
+                            return (
+                              <span
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                                  stageColors[stage] || stageColors.sales_order
+                                }`}
+                              >
+                                {stageLabels[stage] || 'Sales Order'}
+                              </span>
+                            );
+                          })() : (
                             <span className="text-[var(--color-on-surface-variant)] font-semibold">—</span>
                           )}
-                        </td>
-                        <td className="py-3.5 px-3 min-w-[150px]">
-                          <span className="font-mono font-black text-[var(--color-primary)] whitespace-nowrap block">{slip.vehicleNo}</span>
-                        </td>
-                        <td className="py-3.5 px-3 min-w-[150px]">
-                          <span className="font-semibold text-[var(--color-on-surface)] flex items-center gap-1 whitespace-nowrap">
-                            <User className="h-3 w-3 text-[var(--color-outline)] shrink-0" />
-                            {slip.driverName || '—'}
-                          </span>
                         </td>
                         <td className="py-3.5 px-3">
                           {(() => {
@@ -1054,12 +1108,55 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                               ? party.name
                               : (linkedSale?.partyName || slip.partyName || '—');
                             return (
-                              <span className="font-semibold text-[var(--color-on-surface)] truncate block max-w-[180px]" title={partyLabel}>
-                                {partyLabel}
-                              </span>
+                              <>
+                                <div className="font-bold text-[var(--color-on-surface)] max-w-[180px] truncate" title={partyLabel}>
+                                  {partyLabel}
+                                </div>
+                                {party?.tradeName ? (
+                                  <div className="text-[10px] text-[var(--color-on-surface-variant)] font-medium mt-0.5 max-w-[180px] truncate">
+                                    ({party.tradeName})
+                                  </div>
+                                ) : null}
+                              </>
                             );
                           })()}
                         </td>
+
+                        {/* Materials Ordered — the linked sale's item rows,
+                            same rendering as the sales table (qty + unit +
+                            location chips). Unlinked slips show '—'. */}
+                        <td className="py-3.5 px-3">
+                          {(linkedSale?.items || []).length > 0 ? (
+                            <div className="space-y-0.5 max-w-[240px]">
+                              {linkedSale!.items.map((si: any, index: number) => (
+                                <div key={index} className="text-[var(--color-on-surface)] font-medium truncate flex items-center gap-1.5">
+                                  <span>{si.itemName}</span>
+                                  <span className="text-[10px] text-[var(--color-on-surface-variant)] font-bold">
+                                    ({Number(si.quantity || 0).toLocaleString('en-IN')} {si.unit})
+                                  </span>
+                                  {si.location && (
+                                    <span className="text-[9px] font-semibold px-1.5 py-0.2 rounded-md bg-[var(--color-surface-container-high)] text-[var(--color-secondary)] truncate max-w-[90px]" title={si.location}>
+                                      {si.location}
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-[var(--color-on-surface-variant)] font-semibold">—</span>
+                          )}
+                        </td>
+
+                        {/* Vehicle — driver INSIDE the vehicle cell beneath the
+                            number (no separate Driver column, 2026-12-01) */}
+                        <td className="py-3.5 px-3 min-w-[150px]">
+                          <span className="font-mono font-black text-[var(--color-primary)] whitespace-nowrap block">{slip.vehicleNo}</span>
+                          <span className="text-[10px] font-semibold text-[var(--color-on-surface-variant)] flex items-center gap-1 mt-0.5 whitespace-nowrap">
+                            <User className="h-3 w-3 text-[var(--color-outline)] shrink-0" />
+                            {slip.driverName || '—'}
+                          </span>
+                        </td>
+
                         <td className="py-3.5 px-3 text-right font-bold">
                           {(slip.netWeightTonnes || 0).toFixed(2)}
                         </td>

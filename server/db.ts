@@ -955,8 +955,13 @@ class ServerLocalDatabase {
     // DIESEL PRICING LOCK (2026-11-17, client directive): the diesel item has
     // NO procured cost of its own — purchase/opening cost are ALWAYS the
     // global diesel_rate (app_defaults snapshot at save time).
+    // ID ANCHOR (2026-12-01): the strict name check matched ANY diesel-named
+    // item ("Diesel Tank" too) — the create-time lock now applies ONLY while
+    // no diesel id anchor is registered; once one exists, new diesel-named
+    // items are ordinary products (re-pointing the anchor re-locks via
+    // updateItem / rate propagation).
     const dieselRateMaster = Number(this.getAppDefault('diesel_rate')) || 0;
-    if (isDieselItemName(data.name) && dieselRateMaster > 0) {
+    if (!this.getDieselItemId() && isDieselItemName(data.name) && dieselRateMaster > 0) {
       data.purchasePrice = dieselRateMaster;
       if (data.openingStockPrice !== undefined || Number(data.openingStock) > 0) {
         data.openingStockPrice = dieselRateMaster;
@@ -1076,12 +1081,20 @@ class ServerLocalDatabase {
       delete (updates as any).type;
     }
     const existing = this.data.items[index];
-    // DIESEL PRICING LOCK (2026-11-17): on a diesel item the procured cost is
-    // fixed at the global diesel_rate — any purchase/opening price riding an
-    // edit is overwritten with the snapshot.
+    // DIESEL PRICING LOCK (2026-11-17): on the diesel item the procured cost
+    // is fixed at the global diesel_rate — any purchase/opening price riding
+    // an edit is overwritten with the snapshot.
+    // ID ANCHOR (2026-12-01): "the diesel item" is the registered id anchor;
+    // while no anchor exists the legacy name-match keeps applying, and the
+    // anchor self-seeds on the first diesel resolution.
     const dieselRateMaster = Number(this.getAppDefault('diesel_rate')) || 0;
-    const isDieselMasterName = isDieselItemName(updates.name ?? existing.name);
-    if (isDieselMasterName && dieselRateMaster > 0) {
+    const dieselAnchorName = dieselRateMaster > 0 && (() => {
+      const anchorId = this.getDieselItemId();
+      if (anchorId) return anchorId === id;
+      // unset anchor: legacy name-match (matches updates or the stored name)
+      return isDieselItemName(updates.name ?? existing.name);
+    })();
+    if (dieselAnchorName) {
       if (updates.purchasePrice !== undefined) updates.purchasePrice = dieselRateMaster;
       if (updates.openingStockPrice !== undefined) updates.openingStockPrice = dieselRateMaster;
     }
@@ -5612,13 +5625,14 @@ class ServerLocalDatabase {
     this.save();
     liveSyncAppDefault(entry);
     // DIESEL RATE PROPAGATION (2026-11-17, user directive): the global diesel
-    // rate IS the diesel item's procured cost — changing it re-prices every
+    // rate IS the diesel item's procured cost — changing it re-prices the
     // diesel item's purchasePrice (and its future opening facts).
+    // ID ANCHOR (2026-12-01): exactly ONE item re-prices — the registered
+    // anchor (or its fallback while unset); other diesel-named items are
+    // ordinary products untouched (this call also self-seeds the anchor).
     if (k === 'diesel_rate' && Number(entry.value) > 0) {
       const rate = Number(entry.value);
-      const dieselItems = (this.data.items || []).filter(
-        (i) => i.type !== 'asset' && i.isActive !== false && isDieselItemName(i.name),
-      );
+      const dieselItems = [this.getDieselItem()].filter((i): i is Item => Boolean(i));
       for (const item of dieselItems) {
         item.purchasePrice = rate;
         item.updatedAt = now;
@@ -5643,10 +5657,40 @@ class ServerLocalDatabase {
   // — the cash left the account when the diesel was purchased, so a diesel
   // row is a vehicle-cost record only (accountId '').
 
-  /** The ONE diesel stock item — an active non-asset item named with the
-   *  word "Diesel" (same word-match convention as tyres). */
-  private resolveDieselItem(): Item | undefined {
-    return this.data.items.find((i) => i.type !== 'asset' && i.isActive !== false && isDieselItemName(i.name));
+  // DIESEL ITEM ANCHOR (2026-12-01): the diesel special-casing is ID-BASED —
+  // the ONE diesel item is registered by its id (app_defaults
+  // 'diesel_item_id', Settings → App Defaults picker). A strict name check
+  // matched ANY item carrying the word ("Diesel Tank" too); an id anchor
+  // makes the identity unique. While no id is registered the legacy
+  // first-name-match stays as the fallback AND self-seeds the anchor once,
+  // so existing deployments settle onto the same item they already used.
+
+  /** The registered Diesel item id (app_defaults 'diesel_item_id'). */
+  public getDieselItemId(): string | undefined {
+    const id = (this.getAppDefault('diesel_item_id') || '').trim();
+    return id || undefined;
+  }
+
+  /** The ONE diesel stock item — by its registered id anchor. Unset (or the
+   *  anchored item gone/deactivated) falls back to the legacy active
+   *  non-asset "Diesel" name-match and self-seeds that id as the anchor. */
+  public getDieselItem(): Item | undefined {
+    const anchorId = this.getDieselItemId();
+    let anchored: Item | undefined;
+    if (anchorId) {
+      anchored = (this.data.items || []).find(
+        (i) => i.id === anchorId && i.type !== 'asset' && i.isActive !== false,
+      );
+      if (anchored) return anchored;
+    }
+    const fallback = (this.data.items || []).find(
+      (i) => i.type !== 'asset' && i.isActive !== false && isDieselItemName(i.name),
+    );
+    if (fallback && !anchored) {
+      // One-time self-seed: persisted as the durable anchor going forward
+      this.upsertAppDefault('diesel_item_id', fallback.id, undefined);
+    }
+    return fallback;
   }
 
   /** The STRICT global ₹/litre — app_defaults 'diesel_rate'. */
@@ -5735,7 +5779,7 @@ class ServerLocalDatabase {
       throw new Error('A diesel fill must pick the inventory location it is issued from — diesel is always taken from stock.');
     }
     const dieselLitres = isDieselFill ? Number(data.litres) || 0 : 0;
-    const dieselItem = isDieselFill ? this.resolveDieselItem() : undefined;
+    const dieselItem = isDieselFill ? this.getDieselItem() : undefined;
     if (isDieselFill && !dieselItem) {
       throw new Error('No diesel item exists in inventory — create a product item named e.g. "Diesel" and receive its stock first.');
     }

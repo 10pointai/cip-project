@@ -27,6 +27,9 @@ interface PartyStatementLedgerProps {
    *  scrolling); containers that scroll themselves (the dashboard modal)
    *  pass 'top-0' */
   stickyHeaderOffset?: string;
+  /** Optional action rendered at the right end of the search/filter row
+   *  (e.g. the party's Create Invoice button, 2026-12-01) */
+  actionSlot?: React.ReactNode;
 }
 
 type FilterChip = 'all' | 'sales' | 'purchases' | 'payments_in' | 'payments_out';
@@ -71,6 +74,7 @@ export function PartyStatementLedger({
   onOpenVoucher,
   onOpenOrder,
   stickyHeaderOffset = 'top-16',
+  actionSlot,
 }: PartyStatementLedgerProps) {
   const [filterType, setFilterType] = useState<FilterChip>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -106,9 +110,7 @@ export function PartyStatementLedger({
     <div className="bg-[var(--color-surface-container-lowest)] rounded-[24px] border border-[var(--color-outline-variant)] shadow-xs overflow-clip space-y-3">
       {/* Table Header Controls — heading, then the search + filter row */}
       <div className="p-4 border-b border-[var(--color-outline-variant)] flex flex-col gap-3">
-          <h3 className="text-sm font-bold text-[var(--color-on-surface)] uppercase tracking-wider">
-          Party Ledger
-        </h3>
+          
 
         <div className="flex items-center gap-3 flex-wrap">
           {/* Search inside ledger */}
@@ -135,6 +137,9 @@ export function PartyStatementLedger({
               </option>
             ))}
           </select>
+
+          {/* Caller's action (Create Invoice) — right end of the search row */}
+          {actionSlot && <div className="ml-auto shrink-0">{actionSlot}</div>}
         </div>
       </div>
 

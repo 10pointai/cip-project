@@ -9,6 +9,9 @@ interface SaleInvoicesViewProps {
   sales: Sale[];
   parties: Party[];
   settings: CompanySettings;
+  /** Optional action rendered at the right end of the search row (e.g. the
+   *  party profile's Create Invoice button, 2026-12-01) */
+  actionSlot?: React.ReactNode;
 }
 
 /**
@@ -17,7 +20,7 @@ interface SaleInvoicesViewProps {
  * settlement record). Invoices are read-only here: they are created from the
  * Create Invoice action (Sales page / Party detail).
  */
-export function SaleInvoicesView({ invoices, sales, parties, settings }: SaleInvoicesViewProps) {
+export function SaleInvoicesView({ invoices, sales, parties, settings, actionSlot }: SaleInvoicesViewProps) {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
 
@@ -57,8 +60,8 @@ export function SaleInvoicesView({ invoices, sales, parties, settings }: SaleInv
           container breaks the sticky top-16 thead, clipping the header into a
           white band). */}
       <div className="bg-[var(--color-surface-container-lowest)] border border-[var(--color-outline-variant)] rounded-2xl overflow-clip shadow-xs">
-        <div className="p-3 border-b border-[var(--color-outline-variant)] bg-[var(--color-surface-container)]/60">
-          <div className="relative max-w-md">
+        <div className="p-3 border-b border-[var(--color-outline-variant)] bg-[var(--color-surface-container)]/60 flex items-center justify-between gap-3">
+          <div className="relative max-w-md flex-1">
             <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--color-outline)]" />
             <input
               type="text"
@@ -68,6 +71,8 @@ export function SaleInvoicesView({ invoices, sales, parties, settings }: SaleInv
               className="w-full pl-10 pr-4 py-2 bg-[var(--color-surface-container)] text-xs font-semibold text-[var(--color-on-surface)] placeholder:text-[var(--color-on-surface-variant)] border border-[var(--color-outline-variant)] rounded-full focus:outline-none focus:bg-[var(--color-surface)] focus:border-[var(--color-primary)] transition-all"
             />
           </div>
+          {/* Caller's action (Create Invoice) — right end of the search row */}
+          {actionSlot && <div className="shrink-0">{actionSlot}</div>}
         </div>
         <div>
           <table className="w-full text-left border-collapse">
@@ -137,6 +142,7 @@ export function SaleInvoicesView({ invoices, sales, parties, settings }: SaleInv
         invoice={detail}
         settings={settings}
         sales={sales}
+        parties={parties}
       />
     </div>
   );

@@ -420,6 +420,7 @@ export function PartyDetailModal({
               invoice={invoice}
               settings={settings}
               sales={sales || localDb.getSales()}
+              parties={[party]}
             />
             );
           }

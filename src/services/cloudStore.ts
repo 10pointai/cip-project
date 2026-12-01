@@ -87,7 +87,11 @@ const PURCHASE_TOUCH: CollectionName[] = ['purchases', 'transactions', 'parties'
 const FEATURE_COLLECTIONS: Record<string, CollectionName[]> = {
   dashboard: ['transactions'],
   parties: ['parties', 'transactions', 'sales', 'saleInvoices', 'purchases', 'accounts'],
-  'cash-bank': ['accounts', 'transfers', 'adjustments', 'transactions', 'parties', 'employeePayments'],
+  // Employee ledger rows fetch TOO (2026-12-01): bank-linked reduce_balance /
+  // direct transactions render in the account ledger — without this entry the
+  // rows only appeared after visiting the Employees feature (its loadFeature
+  // was the sole fetcher of the collection).
+  'cash-bank': ['accounts', 'transfers', 'adjustments', 'transactions', 'parties', 'employeePayments', 'employeeLedgerTransactions'],
   items: ['items', 'categories', 'units', 'locations', 'stockAdjustments', 'inventoryUnits'],
   // 'batchMixes' + 'productionBatches' ride with sales: the produce-direct
   // run toggle in the sale form resolves each line's recipe from this
@@ -1740,6 +1744,11 @@ class CloudStore {
   private adoptUnit(serverUnit: InventoryUnit) {
     this.inventoryUnits = this.inventoryUnits.map((u) => (u.id === serverUnit.id ? { ...serverUnit } : u));
     this.notify();
+    // The server's MUTATE response is a raw row (createdById only) — actor
+    // names, supplierName and vehicle/location copies are read-timehydration
+    // served only by the GET. Refetch the register so the resolved row
+    // replaces it in run time — no manual resync needed.
+    this.loadCollections(['inventoryUnits']);
   }
 
   public addInventoryUnit(unitData: Partial<InventoryUnit> & { itemId: string; serialNumber: string }): InventoryUnit {
@@ -1760,6 +1769,9 @@ class CloudStore {
         if (res?.data?.id) {
           this.inventoryUnits = this.inventoryUnits.map((u) => (u.id === newUnit.id ? { ...res.data } : u));
           this.notify();
+          // Adopted row lacks the read-time hydrated names (created/updated
+          // by, supplier) — refetch so they reflect immediately.
+          this.loadCollections(['inventoryUnits']);
         }
       })
       .catch(async (err) => {
@@ -1783,6 +1795,7 @@ class CloudStore {
               const retry = await api.createInventoryUnit(retryPayload as any);
               this.inventoryUnits = this.inventoryUnits.map((u) => (u.id === newUnit.id ? { ...(retry?.data || { ...newUnit }) } : u));
               this.notify();
+              this.loadCollections(['inventoryUnits']);
               return;
             }
           } catch {
@@ -1824,6 +1837,9 @@ class CloudStore {
             return server ? { ...server } : u;
           });
           this.notify();
+          // Adopted rows lack the read-time hydrated names — refetch so they
+          // reflect immediately (no manual resync).
+          this.loadCollections(['inventoryUnits']);
         }
       })
       .catch(async (err) => {
@@ -1853,6 +1869,7 @@ class CloudStore {
                   return server ? { ...server } : u;
                 });
                 this.notify();
+                this.loadCollections(['inventoryUnits']);
                 return;
               }
             }

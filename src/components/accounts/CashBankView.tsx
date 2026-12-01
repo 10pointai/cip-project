@@ -411,6 +411,8 @@ export function CashBankView({
           moneyIn: isOut ? 0 : Number(t.amount) || 0,
           moneyOut: isOut ? Number(t.amount) || 0 : 0,
           createdAt: t.createdAt,
+          // DONE-BY AUDIT (2026-11-21): resolved from createdById at fetch time
+          recordedBy: t.createdByName,
           // assigned by the registration-order sequencer below
           runningBalance: 0,
         });

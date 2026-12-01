@@ -56,6 +56,9 @@ interface LedgerLine {
   /** manual employee-ledger txn rows are editable; accruals and legacy rows are not */
   editable?: boolean;
   isAccrual?: boolean;
+  /** DONE-BY AUDIT: the recording operator on manual rows (never set on
+   *  accrual / opening / legacy rows) */
+  createdByName?: string;
 }
 
 /** Internal type → employer-facing label ('reduce_balance' is presented as
@@ -144,6 +147,8 @@ export function EmployeeLedgerView({ employees, focusedEmpId }: EmployeeLedgerVi
           refId: t.id,
           editable: t.source !== 'accrual_engine',
           isAccrual: t.type === 'wage_accrual',
+          // DONE-BY AUDIT (2026-11-21): server-resolved from createdById
+          createdByName: t.createdByName,
         }));
 
       // Legacy payroll payouts recorded before the ledger existed — they stay
@@ -207,6 +212,8 @@ export function EmployeeLedgerView({ employees, focusedEmpId }: EmployeeLedgerVi
           balance: running,
           editable: f.editable,
           isAccrual: f.isAccrual,
+          // DONE-BY AUDIT: rides the fold to the Recorded By column
+          createdByName: f.createdByName,
         });
       });
 
@@ -448,9 +455,11 @@ export function EmployeeLedgerView({ employees, focusedEmpId }: EmployeeLedgerVi
                       <td className="p-4 font-black text-[var(--color-on-surface)]">
                         {formatCurrency(line.balance, currencySymbol)}
                       </td>
-                      {/* DONE-BY AUDIT (2026-11-21): only employer-entered rows carry a recorder; wage accruals are engine rows */}
+                      {/* DONE-BY AUDIT (2026-11-21): only employer-entered rows carry a recorder —
+                          engine accruals, opening rows and legacy payouts show — (the old
+                          check read line.source/type, fields LedgerLine never carried) */}
                       <td className="p-4 text-[11px] font-medium text-[var(--color-on-surface)]">
-                        {line.source === 'accrual_engine' || line.type === 'wage_accrual'
+                        {line.kind === 'wage_accrual' || line.kind === 'legacy_payment' || line.kind === 'opening'
                           ? <span className="text-[var(--color-outline)]">—</span>
                           : (line.createdByName || <span className="italic text-[var(--color-outline)]">Unknown</span>)}
                       </td>

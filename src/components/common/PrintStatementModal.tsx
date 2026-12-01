@@ -93,7 +93,7 @@ export function PrintStatementModal({
                 <h1 className="text-xl font-black tracking-tight text-slate-900 uppercase">
                   {settings.companyName}
                 </h1>
-                <p className="text-xs font-semibold text-amber-700 mt-0.5">{settings.tradeName}</p>
+                
                 <p className="text-xs text-slate-600 max-w-md mt-1">{settings.tagline}</p>
                 <p className="text-xs text-slate-600 mt-1">
                   <strong>Regd. Office:</strong> {settings.registeredAddress.street}, {settings.registeredAddress.city}, {settings.registeredAddress.state} - {settings.registeredAddress.pincode}

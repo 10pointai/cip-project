@@ -358,6 +358,20 @@ export function SettingsView({ settings, onUpdateSettings }: SettingsViewProps) 
         {(cloudStore.getAppDefaults().length === 0) && (
           <p className="text-xs text-[var(--color-on-surface-variant)] py-2">No defaults saved yet.</p>
         )}
+        {/* THE DIESEL ITEM — unique identity by id (app_defaults
+            'diesel_item_id', 2026-12-01): the strict name check matched ANY
+            item carrying the word ("Diesel Tank" too); the pricing lock, the
+            global-rate propagation and the fuel-fill source all pin to THIS
+            item regardless of its name. */}
+        <DieselItemPicker
+          currentId={(() => {
+            try { return (cloudStore.getAppDefault('diesel_item_id') || '').trim(); } catch { return ''; }
+          })()}
+          onSave={(id) => {
+            cloudStore.setAppDefault('diesel_item_id', id);
+            showToast('Diesel item saved.');
+          }}
+        />
         <div className="divide-y divide-[var(--color-outline-variant)]/50">
           {cloudStore.getAppDefaults().map((d) => (
             <div key={d.key}>
@@ -377,6 +391,49 @@ export function SettingsView({ settings, onUpdateSettings }: SettingsViewProps) 
 const APP_DEFAULT_LABELS: Record<string, string> = {
   diesel_rate: 'Diesel Rate (₹ per litre)',
 };
+
+/** THE DIESEL ITEM picker (app_defaults 'diesel_item_id'): every active
+ *  non-asset item is selectable; the chosen item's id becomes the unique
+ *  anchor for the pricing lock, the global-rate propagation and the
+ *  fuel-fill source. Renders even before the key exists (first save mints
+ *  the row); empty selection falls back to the legacy name-match. */
+function DieselItemPicker({ currentId, onSave }: { currentId: string; onSave: (id: string) => void }) {
+  const items = cloudStore.getItems().filter((i) => i.type !== 'asset' && i.isActive !== false);
+  const current = currentId ? items.find((i) => i.id === currentId) : undefined;
+  return (
+    <div className="py-3 flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="p-2 rounded-xl bg-[var(--color-tertiary-container)] text-[var(--color-on-tertiary-container)] shrink-0">
+          <Fuel className="w-4 h-4" />
+        </span>
+        <div className="min-w-0">
+          <p className="text-xs font-bold text-[var(--color-on-surface)]">
+            Diesel Item
+            {current && <span className="ml-2 font-semibold text-[var(--color-tertiary)]">({current.name})</span>}
+          </p>
+          <p className="text-[9px] font-mono font-semibold text-[var(--color-on-surface-variant)]">
+            diesel_item_id · picks the ONE item whose cost is the global diesel_rate
+          </p>
+        </div>
+      </div>
+      <select
+        value={currentId}
+        onChange={(e) => onSave(e.target.value)}
+        className={`px-3 py-2 bg-[var(--color-surface-container-lowest)] border rounded-full text-xs font-bold text-[var(--color-on-surface)] max-w-[240px] truncate focus:outline-none focus:border-[var(--color-primary)] ${
+          currentId ? 'border-[var(--color-tertiary)]' : 'border-[var(--color-outline-variant)]'
+        }`}
+        title="The unique Diesel inventory item (by id, not name)"
+      >
+        <option value="">— unset (legacy name match) —</option>
+        {items.map((i) => (
+          <option key={i.id} value={i.id}>
+            {i.name}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
 
 function AppDefaultRow({ def, onSave }: { def: AppDefault; onSave: (value: string) => void }) {
   const [editing, setEditing] = useState(false);

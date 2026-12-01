@@ -96,9 +96,17 @@ export function BulkExpenseCreateModal({ isOpen, onClose }: BulkExpenseCreateMod
   }, [isOpen]);
   // DIESEL FROM INVENTORY (2026-11-17): diesel rows issue from the diesel
   // item's per-location stock — never a direct fill.
+  // ID ANCHOR (2026-12-01): resolves by the registered diesel item id first;
+  // name-matching only remains the fallback while no anchor is set.
   const dieselStockItem = useMemo<Item | undefined>(() => {
     try {
-      return (localDb.getItems() || []).filter((i) => i.type !== 'asset' && i.isActive !== false && isDieselItemName(i.name))[0];
+      const anchorId = localDb.getAppDefault('diesel_item_id');
+      const all = localDb.getItems() || [];
+      if (anchorId) {
+        const anchored = all.find((i) => i.id === anchorId && i.type !== 'asset' && i.isActive !== false);
+        if (anchored) return anchored;
+      }
+      return all.filter((i) => i.type !== 'asset' && i.isActive !== false && isDieselItemName(i.name))[0];
     } catch { return undefined; }
   }, [isOpen]);
 
