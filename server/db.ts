@@ -3843,6 +3843,8 @@ class ServerLocalDatabase {
         saleNumber: saleRow?.saleNumber || li.saleNumber,
         itemName: master?.name,
         itemCode: master?.code,
+        // HSN/SAC prints on the invoice — resolved live from the items master
+        hsnCode: master?.hsnSacCode,
         unit: unitId ? this.data.units.find((u) => u.id === unitId)?.code || undefined : master?.unit,
         location: li.locationId ? this.data.locations.find((l) => l.id === li.locationId)?.name : undefined,
         amount: (Number(li.quantity) || 0) * (Number(li.rate) || 0),

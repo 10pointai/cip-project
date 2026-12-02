@@ -1457,6 +1457,7 @@ export interface SaleInvoiceItem {
   itemCode?: string;
   unit?: string;
   location?: string;
+  hsnCode?: string; // JOINed live from the items master (hsnSacCode)
   quantity: number;
   rate: number;
   amount?: number; // convenience: quantity * rate
