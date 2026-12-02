@@ -83,6 +83,12 @@ interface BulkDoc {
   settlementType: 'none' | 'credit' | 'account';
   settlementAccountId: string;
   paymentMode: string;
+  /** PER-DOC PAYMENT (2026-12-02, replacing the batch-level mode): 'credit'
+   *  (default) books the plain credit flow; a Cash/Bank account id keeps the
+   *  SAME credit sale flow and adds one auto payment_in voucher for THIS
+   *  document's grand total into that account. Quotation rows carry no
+   *  money flow — an account there is a save-time error. */
+  paymentValue: string;
 }
 
 // 2026-11-20 (user directive): bulk creation offers ONLY Quotation and Sales
@@ -126,6 +132,7 @@ const emptyDoc = (): BulkDoc => ({
   settlementType: 'none',
   settlementAccountId: '',
   paymentMode: 'bank_transfer',
+  paymentValue: 'credit',
 });
 
 interface BulkSalesCreateModalProps {
@@ -138,6 +145,15 @@ interface BulkSalesCreateModalProps {
   existingNumbers: string[];
   /** Same mutator the single-create form uses (one call per document) */
   onAddSale: (payload: any) => any;
+  /** QUICK PARTY CREATE (2026-12-02): minimal legal-name-only party creation
+   *  from any row's party picker; resolves with the server-minted party
+   *  (caller reloads the parties cache). Omitted when the operator lacks
+   *  manage_parties — the option does not render. */
+  onQuickCreateParty?: (legalName: string) => Promise<{ party?: Party; error?: string }>;
+  /** AUTO PAYMENT-IN (2026-12-02): posts one payment_in voucher into the
+   *  chosen Cash/Bank account for a money-stage document's grand total
+   *  (the sale itself stays on the credit flow). */
+  onAutoPaymentIn?: (pay: { partyId: string; amount: number; date: string; accountId: string; paymentMode?: string; saleNumber?: string }) => void;
 }
 
 export function BulkSalesCreateModal({
@@ -148,12 +164,23 @@ export function BulkSalesCreateModal({
   settings,
   existingNumbers,
   onAddSale,
+  onQuickCreateParty,
+  onAutoPaymentIn,
 }: BulkSalesCreateModalProps) {
   const [docs, setDocs] = useState<BulkDoc[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [isPasteOpen, setIsPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [pasteReport, setPasteReport] = useState<{ ok: number; badParties: string[]; badItems: string[] } | null>(null);
+
+  // PER-DOC PAYMENT (2026-12-02, replaced the batch-level mode after the
+  // user's change): each row settles into its own account via the payment
+  // column ('credit' = plain credit flow, no voucher).
+
+  // QUICK CREATE PARTY (2026-12-02, DIALOG RETIRED): the picker's
+  // "Create New Party…" option now switches the row to an INLINE legal-name
+  // input (like the outsourced-vehicle column) and the party is created at
+  // SAVE time — party first, then the document (see handleSubmitBatch).
 
   // Fresh batch every time the modal opens — ONE empty document to start;
   // more rows via "Add Row" / paste-in
@@ -566,7 +593,7 @@ export function BulkSalesCreateModal({
   };
 
   // --- Submit ----------------------------------------------------------------
-  const handleSubmitBatch = () => {
+  const handleSubmitBatch = async () => {
     // FINAL reference numbers: a typed number wins; empty falls back to the
     // auto suggestion at save time. Typing is validated here.
     const finalNumbers = docs.map((doc, i) => (doc.number || '').trim() || docNumbers[i] || '');
@@ -590,9 +617,27 @@ export function BulkSalesCreateModal({
     for (let i = 0; i < docs.length; i++) {
       const doc = docs[i];
       const num = finalNumbers[i] || `document ${i + 1}`;
-      if (!doc.partyId) {
+      // PARTY: either an existing picker selection OR a new party typed
+      // inline (partyRaw is that new legal name; created at save, before
+      // the document). A blank inline input is a validation error.
+      const isNewPartyName = !doc.partyId && doc.partyRaw !== undefined;
+      if (!doc.partyId && !isNewPartyName) {
         setError(`Document ${i + 1} (${num}): Please select a Party.`);
         return;
+      }
+      if (isNewPartyName && !doc.partyRaw.trim()) {
+        setError(`Document ${i + 1} (${num}): Type the new party's legal name (or pick one from the list).`);
+        return;
+      }
+      // INLINE DUPLICATE FLAG (user rule: BLOCK, never silently reuse): an
+      // inline name that already belongs to a party blocks the save.
+      if (isNewPartyName) {
+        const n = doc.partyRaw.trim().toLowerCase();
+        const dup = parties.find((p) => p.name.trim().toLowerCase() === n);
+        if (dup) {
+          setError(`Document ${i + 1} (${num}): a party named "${dup.name}" already exists — select it from the party list instead of creating it.`);
+          return;
+        }
       }
       // Compulsory vehicle (same rule as the Add Sale form) — the trip slip
       // derives from this attachment. Quotation-stage documents ship without
@@ -660,9 +705,51 @@ export function BulkSalesCreateModal({
       }
       // (No settlement-account validation: 2026-10-28 — the money flow is
       // FORCE-BOOKED on credit for every SO / direct invoice; nothing to pick.)
+
+      // PER-DOC PAYMENT (2026-12-02): 'credit' or a live Cash/Bank account —
+      // quotations carry no money flow, so an account there is an error.
+      const wantsPayment = doc.paymentValue !== 'credit';
+      if (wantsPayment) {
+        if (doc.stage === 'quotation') {
+          setError(`Document ${i + 1} (${num}) is a Quotation — quotations carry no money flow. Set its Payment back to Book on Credit.`);
+          return;
+        }
+        if (!activeAccounts.some((a) => a.id === doc.paymentValue)) {
+          setError(`Document ${i + 1} (${num}): the selected payment account is no longer active — pick another (or Book on Credit).`);
+          return;
+        }
+      }
+    }
+
+    // SAVE-TIME PARTY CREATION (2026-12-02): rows in "new party" mode get
+    // their party created FIRST — one sequential POST each — and only then
+    // is the corresponding sales document created against the server-minted
+    // id. The same inline name twice in one batch reuses the first creation
+    // (never two POSTs for one party). The parties cache already reloaded by
+    // the time the documents are booked (the App handler awaits it).
+    const createdPartyByDoc = new Map<string, string>();
+    const createdPartyByName = new Map<string, string>();
+    for (const doc of docs) {
+      if (doc.partyId || doc.partyRaw === undefined) continue;
+      const name = doc.partyRaw.trim();
+      if (!name) continue;
+      let partyId = createdPartyByName.get(name.toLowerCase());
+      if (!partyId && onQuickCreateParty) {
+        const res = await onQuickCreateParty(name);
+        if (!res?.party?.id) {
+          setError(`Failed to create party "${name}"${res?.error ? `: ${res.error}` : ''}. Nothing was booked — fix the row and save again.`);
+          return;
+        }
+        partyId = res.party.id;
+        createdPartyByName.set(name.toLowerCase(), partyId);
+      }
+      if (partyId) createdPartyByDoc.set(doc.id, partyId);
     }
 
     docs.forEach((doc, i) => {
+      // Party id: a picker selection, or the id minted for this row's new
+      // party a moment ago
+      const resolvedPartyId = doc.partyId || createdPartyByDoc.get(doc.id) || '';
       const itemsList = doc.items
         .filter((l) => l.itemId && Number(l.quantity) > 0 && Number(l.rate) > 0)
         .map((line) => {
@@ -713,7 +800,7 @@ export function BulkSalesCreateModal({
       // Dispatch: own fleet (FK) or OUTSOURCED (typed plate on the master)
       onAddSale({
         saleNumber: finalNumbers[i],
-        partyId: doc.partyId,
+        partyId: resolvedPartyId,
         date: doc.date,
         ...(doc.vehicleId === '__out__'
           ? { vehicleNo: doc.outsourcedNo.trim().toUpperCase() }
@@ -744,6 +831,20 @@ export function BulkSalesCreateModal({
           settlementType: moneyStage ? 'credit' : undefined,
         },
       });
+      // AUTO PAYMENT-IN: money-stage documents only — one voucher into THIS
+      // document's chosen account for its grand total (the credit receivable
+      // is booked by the sale, this books the receipt against it).
+      const docPay = doc.paymentValue !== 'credit' ? activeAccounts.find((a) => a.id === doc.paymentValue) : null;
+      if (moneyStage && docPay && onAutoPaymentIn) {
+        onAutoPaymentIn({
+          partyId: resolvedPartyId,
+          amount: docGrand(doc),
+          date: doc.date,
+          accountId: docPay.id,
+          paymentMode: docPay.type === 'cash' ? 'cash' : 'bank_transfer',
+          saleNumber: finalNumbers[i],
+        });
+      }
     });
 
     onClose();
@@ -808,7 +909,7 @@ export function BulkSalesCreateModal({
               its document-level columns spanning them */}
           <div className="border border-[var(--color-outline-variant)] rounded-2xl bg-[var(--color-surface-container)] overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left min-w-[3930px]">
+              <table className="w-full text-left min-w-[4160px]">
                 <thead>
                   <tr className="bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)] font-bold text-[11px] uppercase border-b border-[var(--color-outline-variant)]">
                     <th className="py-2.5 px-2 w-12 text-center">#</th>
@@ -835,6 +936,7 @@ export function BulkSalesCreateModal({
                     <th className="py-2.5 px-3 min-w-[260px]">Fleet Cost (₹/T-km)</th>
                     <th className="py-2.5 px-2 w-28 text-center">Include Transport Cost</th>
                     <th className="py-2.5 px-3 w-44 text-right">Doc Total</th>
+                    <th className="py-2.5 px-3 min-w-[230px]">Payment</th>
                     <th className="py-2.5 px-2 w-12"></th>
                   </tr>
                 </thead>
@@ -854,7 +956,13 @@ export function BulkSalesCreateModal({
                       const lineProd = productItems.find((p) => p.id === line.itemId);
                       const calc = calcLine(line);
                       const itemUnmatched = !line.itemId && Boolean(line.itemRaw);
-                      const partyUnmatched = isGroupStart && !doc.partyId && Boolean(doc.partyRaw);
+                      // NEW-PARTY MODE: no picker selection + partyRaw holding
+                      // the typed legal name (set via "Create New Party…" or
+                      // an unmatched pasted row). The party is created at SAVE.
+                      const isNewPartyName = !doc.partyId && doc.partyRaw !== undefined;
+                      const partyDup = isNewPartyName && doc.partyRaw.trim()
+                        ? parties.find((p) => p.name.trim().toLowerCase() === doc.partyRaw!.trim().toLowerCase())
+                        : undefined;
                       const docCalc = calcDoc(doc);
                       const lineMix = line.produceDirect ? activeMixByItem.get(line.itemId) : undefined;
                       return (
@@ -909,38 +1017,82 @@ export function BulkSalesCreateModal({
                                 />
                               </td>
                               <td rowSpan={docRowSpan} className="py-2 px-3 align-top">
-                                <div className={`mt-0.5 ${partyUnmatched ? 'rounded-lg ring-1 ring-[var(--color-error)]/60' : ''}`}>
-                                  <SearchableSelect
-                                    value={doc.partyId}
-                                    onChange={(v) => {
-                                      patchDoc(doc.id, { partyId: v, partyRaw: undefined });
-                                      // Pre-fill the drop site from the party's
-                                      // address once (still editable per document)
-                                      if (!doc.siteAddress.trim()) {
-                                        const p = parties.find((pp) => pp.id === v);
-                                        if (p?.address) {
-                                          patchDoc(doc.id, {
-                                            siteAddress: [
-                                              p.address.street, p.address.city,
-                                              `${p.address.state} ${p.address.pincode}`.trim(),
-                                            ].filter(Boolean).join(', '),
-                                          });
+                                {isNewPartyName ? (
+                                  /* INLINE NEW PARTY (2026-12-02, replaces the
+                                     dialog): typed like the outsourced-vehicle
+                                     column — the party is created at SAVE,
+                                     party first, then this row's document. */
+                                  <div>
+                                    <div className={`relative ${partyDup ? 'rounded-lg ring-1 ring-[var(--color-error)]/60' : ''}`}>
+                                      <input
+                                        type="text"
+                                        value={doc.partyRaw || ''}
+                                        onChange={(e) => patchDoc(doc.id, { partyRaw: e.target.value })}
+                                        onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }}
+                                        placeholder="New party legal name…"
+                                        autoFocus={!doc.partyRaw}
+                                        title="The party is created when the documents are saved — party first, then its sales order"
+                                        className="w-full pr-6 px-2 py-1.5 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-lg text-[13px] font-medium text-[var(--color-on-surface)] placeholder:text-[var(--color-outline)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => patchDoc(doc.id, { partyRaw: undefined })}
+                                        title="Back to the party list"
+                                        className="absolute right-0.5 top-1/2 -translate-y-1/2 p-1 text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)] hover:bg-[var(--color-surface-container-high)] rounded-full transition-colors"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                    {/* INLINE DUPLICATE FLAG (user rule: block — the
+                                        save is refused, never silently reused) */}
+                                    {partyDup && (
+                                      <p className="mt-1 text-[9px] font-semibold text-[var(--color-error)] leading-tight break-words">
+                                        Party "{partyDup.name}" already exists — pick it from the list.
+                                      </p>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <SearchableSelect
+                                      value={doc.partyId}
+                                      onChange={(v) => {
+                                        // NEW-PARTY MODE — switch the row to the
+                                        // inline legal-name input (raw '' = blank)
+                                        if (v === '__create_new__') {
+                                          patchDoc(doc.id, { partyId: '', partyRaw: '' });
+                                          return;
                                         }
-                                      }
-                                    }}
-                                    placeholder={partyUnmatched ? `"${doc.partyRaw}" — not found` : 'Type party name...'}
-                                    closedDisplay={(() => {
-                                      if (partyUnmatched) return `"${doc.partyRaw}" — not found`;
-                                      const p = parties.find((pp) => pp.id === doc.partyId);
-                                      return p ? p.name : '';
-                                    })()}
-                                    options={parties.map((p) => ({
-                                      value: p.id,
-                                      label: p.name,
-                                      sub: p.tradeName ? `(${p.tradeName})` : undefined,
-                                    }))}
-                                  />
-                                </div>
+                                        patchDoc(doc.id, { partyId: v, partyRaw: undefined });
+                                        // Pre-fill the drop site from the party's
+                                        // address once (still editable per document)
+                                        if (!doc.siteAddress.trim()) {
+                                          const p = parties.find((pp) => pp.id === v);
+                                          if (p?.address) {
+                                            patchDoc(doc.id, {
+                                              siteAddress: [
+                                                p.address.street, p.address.city,
+                                                `${p.address.state} ${p.address.pincode}`.trim(),
+                                              ].filter(Boolean).join(', '),
+                                            });
+                                          }
+                                        }
+                                      }}
+                                      placeholder="Type party name..."
+                                      closedDisplay={(() => {
+                                        const p = parties.find((pp) => pp.id === doc.partyId);
+                                        return p ? p.name : '';
+                                      })()}
+                                      options={[
+                                        ...parties.map((p) => ({
+                                          value: p.id,
+                                          label: p.name,
+                                          sub: p.tradeName ? `(${p.tradeName})` : undefined,
+                                        })),
+                                        ...(onQuickCreateParty ? [{ value: '__create_new__', label: '➕ Create New Party…' }] : []),
+                                      ]}
+                                    />
+                                  </div>
+                                )}
                               </td>
                             </>
                           )}
@@ -1290,6 +1442,31 @@ export function BulkSalesCreateModal({
                                   {formatCurrency2(docGrand(doc))}
                                 </span>
                               </td>
+
+                              {/* PER-DOC PAYMENT (2026-12-02, column moved to the
+                                  grid's tail so settlement reads last): Book on
+                                  Credit (default, plain credit flow) or one
+                                  Cash/Bank account — selecting an account keeps
+                                  the credit flow and adds one payment-in voucher
+                                  for this doc's grand total into it at save. */}
+                              <td rowSpan={docRowSpan} className="py-2 px-3 align-top">
+                                <SearchableSelect
+                                  value={doc.paymentValue}
+                                  onChange={(v) => patchDoc(doc.id, { paymentValue: v || 'credit' })}
+                                  closedDisplay={doc.paymentValue === 'credit'
+                                    ? 'Book on Credit'
+                                    : (activeAccounts.find((a) => a.id === doc.paymentValue)?.name || '')}
+                                  placeholder="Book on Credit…"
+                                  options={[
+                                    { value: 'credit', label: 'Book on Credit' },
+                                    ...activeAccounts.map((a) => ({
+                                      value: a.id,
+                                      label: a.name,
+                                      sub: a.type === 'bank' ? 'Bank account' : 'Cash account',
+                                    })),
+                                  ]}
+                                />
+                              </td>
                             </>
                           )}
 
@@ -1392,9 +1569,9 @@ export function BulkSalesCreateModal({
                 >
                   <Plus className="w-3.5 h-3.5" /> Add 5 Rows
                 </button>
-                
+
               </div>
-              
+
             </div>
           </div>
 
@@ -1419,6 +1596,7 @@ export function BulkSalesCreateModal({
           </button>
         </div>
       </div>
+
     </div>
   );
 }

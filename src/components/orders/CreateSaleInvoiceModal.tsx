@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { X, FileCheck, AlertTriangle, Users } from 'lucide-react';
-import { Party, Sale, CashBankAccount, CompanySettings, SalesOrderItem, SaleInvoiceItem } from '../../types';
+import { X, FileCheck, AlertTriangle, Users, ClipboardCheck } from 'lucide-react';
+import { Party, Sale, CashBankAccount, CompanySettings, SalesOrderItem, SaleInvoiceItem, SaleInvoice, SaleInvoiceOrderLink } from '../../types';
 import { SearchableSelect } from './SearchableSelect';
+import { SaleInvoiceDetailModal } from './SaleInvoiceDetailModal';
 
 interface CreateSaleInvoiceModalProps {
   open: boolean;
@@ -39,6 +40,12 @@ export function CreateSaleInvoiceModal({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [notes, setNotes] = useState('');
   const [error, setError] = useState<string | null>(null);
+  // REVIEW LAYER (2026-12-02): the invoice is NOT created straight from the
+  // picker — the "Review Invoice" button opens the SaleInvoiceDetailModal in
+  // review mode (draft invoice + detailed summary tabs) and CREATION happens
+  // only from that preview's "Create Invoice" button.
+  const [isReviewOpen, setIsReviewOpen] = useState(false);
+  const [reviewBusy, setReviewBusy] = useState(false);
 
   // Fresh state per open (party preset from the Party-detail entry point)
   useEffect(() => {
@@ -47,6 +54,8 @@ export function CreateSaleInvoiceModal({
       setSelectedIds(new Set());
       setNotes('');
       setError(null);
+      setIsReviewOpen(false);
+      setReviewBusy(false);
     }
   }, [open, presetPartyId]);
 
@@ -118,19 +127,19 @@ export function CreateSaleInvoiceModal({
     });
   };
 
-  const handleSubmit = () => {
-    if (!partyId) {
-      setError('Choose the party whose sales orders this invoice bills.');
-      return;
-    }
-    if (selectedSales.length === 0) {
-      setError('Select at least one sales order to invoice.');
-      return;
-    }
-    setError(null);
-    // Flattened lines for the instant optimistic view (server re-derives its
-    // own authoritative rows from the member masters).
-    const optimisticItems: SaleInvoiceItem[] = selectedSales.flatMap((s) => {
+  const validateSelection = (): string | null => {
+    if (!partyId) return 'Choose the party whose sales orders this invoice bills.';
+    if (selectedSales.length === 0) return 'Select at least one sales order to invoice.';
+    return null;
+  };
+
+  // REVIEW DRAFT (2026-12-02): the invoice assembled BEFORE any booking —
+  // the exact shape the created invoice will carry (flat item lines from
+  // each member's current stage + member-order links + the stage-total
+  // roll-ups). Rendered by SaleInvoiceDetailModal in review mode.
+  const draft = useMemo<SaleInvoice>(() => {
+    const now = new Date().toISOString();
+    const items: SaleInvoiceItem[] = selectedSales.flatMap((s) => {
       const latest = (s.stages || []).length > 0 ? (s.stages || [])[(s.stages || []).length - 1] : undefined;
       const rows = (latest?.items || s.items || []) as SalesOrderItem[];
       return rows
@@ -154,18 +163,69 @@ export function CreateSaleInvoiceModal({
           itemNotes: li.itemNotes,
         }));
     });
-    onSubmit({
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const orders: SaleInvoiceOrderLink[] = selectedSales.map((s, idx) => ({
+      id: `sio-preview-${idx}`,
+      salesInvoiceId: '',
+      saleId: s.id,
+      saleTotalAmount: r2(Number(((s.stages || [])[(s.stages || []).length - 1])?.totalAmount) || 0),
+      saleNumber: s.saleNumber,
+      saleDate: s.date,
+      createdAt: now,
+    }));
+    return {
+      id: 'invoice-preview-draft',
+      invoiceNumber: '',
       partyId,
       date: new Date().toISOString().split('T')[0],
-      saleIds: selectedSales.map((s) => s.id),
       notes: notes.trim() || undefined,
       subtotal: totals.subtotal,
       taxAmount: totals.taxAmount,
       totalAmount: totals.totalAmount,
       transportCharges: totals.transportCharges,
-      items: optimisticItems,
-    });
-    onClose();
+      cashApplied: true,
+      settlementType: 'credit',
+      orders,
+      items,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }, [selectedSales, partyId, notes, totals]);
+
+  // REVIEW LAYER entry — validation here; the actual booking stays in the
+  // review modal's Create button.
+  const beginReview = () => {
+    const msg = validateSelection();
+    if (msg) {
+      setError(msg);
+      return;
+    }
+    setError(null);
+    setIsReviewOpen(true);
+  };
+
+  // CREATE — called from the review modal's Create Invoice button. The
+  // server re-derives its own authoritative rows; the flattened lines here
+  // ride only as the optimistic instant view.
+  const confirmCreate = () => {
+    setReviewBusy(true);
+    try {
+      onSubmit({
+        partyId,
+        date: draft.date,
+        saleIds: selectedSales.map((s) => s.id),
+        notes: notes.trim() || undefined,
+        subtotal: totals.subtotal,
+        taxAmount: totals.taxAmount,
+        totalAmount: totals.totalAmount,
+        transportCharges: totals.transportCharges,
+        items: draft.items,
+      });
+    } finally {
+      setReviewBusy(false);
+      setIsReviewOpen(false);
+      onClose();
+    }
   };
 
   if (!open) return null;
@@ -317,16 +377,33 @@ export function CreateSaleInvoiceModal({
             </button>
             <button
               type="button"
-              onClick={handleSubmit}
+              onClick={beginReview}
               disabled={selectedIds.size === 0}
               className="inline-flex items-center gap-1.5 px-5 py-2 bg-[var(--color-primary)] hover:opacity-90 text-[var(--color-on-primary)] font-bold text-xs rounded-full transition-all shadow-xs active:scale-95 disabled:opacity-40 disabled:pointer-events-none"
             >
-              <FileCheck className="w-3.5 h-3.5" />
-              Create Invoice
+              <ClipboardCheck className="w-3.5 h-3.5" />
+              Review Invoice
             </button>
           </div>
         </div>
       </div>
+
+      {/* REVIEW LAYER (2026-12-02) — the invoice + detailed-summary preview
+          riding the standard invoice story modal; creation happens only from
+          its Create Invoice button. Rendered ABOVE the picker modal so the
+          Back button returns to the selection. */}
+      <SaleInvoiceDetailModal
+        isOpen={isReviewOpen}
+        onClose={() => setIsReviewOpen(false)}
+        invoice={draft}
+        settings={settings}
+        sales={sales}
+        parties={parties}
+        review
+        reviewBusy={reviewBusy}
+        onReviewCreate={confirmCreate}
+        onReviewBack={() => setIsReviewOpen(false)}
+      />
     </div>
   );
 }

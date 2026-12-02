@@ -28,7 +28,7 @@ import { useDatabase } from '../../hooks/useDatabase';
 import { formatCurrency } from '../../utils/formatters';
 import { EmployeeLedgerView, LedgerTxnModal } from './EmployeeLedgerView';
 import { employeeLedgerBalance } from '../../utils/employeeLedger';
-import { EmployeeMonthlyTimesheetView } from './EmployeeMonthlyTimesheetModal';
+import { EmployeeAttendanceMonthGrid } from './AttendanceInOutView';
 
 interface EmployeeDetailViewProps {
   employee: Employee | null;
@@ -134,8 +134,8 @@ export function EmployeeDetailView({
     }
   };
 
-  // Details master card (default) | Ledger | Attendance
-  const [activeTab, setActiveTab] = useState<'details' | 'ledger' | 'attendance'>('details');
+  // Ledger (default — Details moved LAST, 2026-12-02) | Attendance | Details
+  const [activeTab, setActiveTab] = useState<'details' | 'ledger' | 'attendance'>('ledger');
   const [docs, setDocs] = useState<AppDocument[]>([]);
   const [isLoadingDocs, setIsLoadingDocs] = useState(false);
   // Record Transaction lives on THIS page's header: the popover (3 choices)
@@ -144,9 +144,9 @@ export function EmployeeDetailView({
   const [recordType, setRecordType] = useState<'adjust' | 'paid' | 'received'>('adjust');
   const [isTxnModalOpen, setIsTxnModalOpen] = useState(false);
 
-  // Reset to the details tab whenever another employee is opened
+  // Reset to the ledger tab (the new first tab) whenever another employee is opened
   useEffect(() => {
-    setActiveTab('details');
+    setActiveTab('ledger');
   }, [employee?.id]);
 
   // Linked verification documents (Aadhaar / PAN scans from S3)
@@ -390,12 +390,12 @@ export function EmployeeDetailView({
         </div>
       </div>
 
-      {/* 3. TABS: Details | Ledger | Attendance */}
+      {/* 3. TABS: Ledger | Attendance | Details (details moved last) */}
       <div className="border-b border-[var(--color-outline-variant)] flex flex-wrap gap-2">
         {([
-          { id: 'details' as const, label: 'Details', icon: UserRound },
           { id: 'ledger' as const, label: 'Ledger', icon: Wallet },
           { id: 'attendance' as const, label: 'Attendance', icon: History },
+          { id: 'details' as const, label: 'Details', icon: UserRound },
         ]).map((tab) => (
           <button
             key={tab.id}
@@ -685,10 +685,9 @@ export function EmployeeDetailView({
       {/* TAB: Attendance — the monthly timesheet register */}
       {activeTab === 'attendance' && (
         <div className="rounded-[24px] border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-lowest)] p-4 shadow-xs">
-          <EmployeeMonthlyTimesheetView
-            employee={employee}
-            initialMonth={new Date().toISOString().split('T')[0].substring(0, 7)}
-          />
+          {/* THE MONTH GRID (2026-12-02) — this employee's Day & Night attendance
+              for the month, the same grid the attendance tab lands on */}
+          <EmployeeAttendanceMonthGrid employee={employee} />
         </div>
       )}
 

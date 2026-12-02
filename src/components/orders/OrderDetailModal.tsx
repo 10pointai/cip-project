@@ -196,11 +196,7 @@ export function OrderDetailModal({
                 <h4 className="text-xs font-bold text-[var(--color-on-surface)] uppercase tracking-wider flex items-center gap-1.5">
                   <Truck className="w-3.5 h-3.5 text-[var(--color-primary)]" /> Dispatch Trip
                 </h4>
-                {linkedTripSlip && (
-                  <span className="text-[9px] font-extrabold uppercase px-2.5 py-0.5 rounded-full bg-[var(--color-info-container)] text-[var(--color-on-info-container)]">
-                    Slip {linkedTripSlip.slipNumber} • {linkedTripSlip.status}
-                  </span>
-                )}
+               
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
                 <div>

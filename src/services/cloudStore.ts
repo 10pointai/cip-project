@@ -2566,6 +2566,11 @@ class CloudStore {
   }
 
   public async bulkAddAttendance(records: any[]): Promise<void> {
+    // SHIFT-KEYED (2026-12-02): day and night are SEPARATE records for the
+    // same date — the merge/adopt key MUST include the shift or the night
+    // save overwrites the day record in this cache (the grid would show the
+    // night status standing alone / the day record vanishing).
+    const shiftOf = (r: any) => (r?.shift === 'night' ? 'night' : 'day');
     const recs: EmployeeAttendance[] = records.map((r, idx) => ({
       id: r.id || `att-${Date.now()}-${idx}`,
       employeeId: r.employeeId || '',
@@ -2575,7 +2580,12 @@ class CloudStore {
       ...r,
     }));
     recs.forEach((rec) => {
-      const existingIdx = this.attendance.findIndex((a) => a.employeeId === rec.employeeId && a.date === rec.date);
+      const existingIdx = this.attendance.findIndex(
+        (a) =>
+          a.employeeId === rec.employeeId &&
+          a.date === rec.date &&
+          (a.shift || 'day') === shiftOf(rec)
+      );
       if (existingIdx >= 0) {
         this.attendance[existingIdx] = { ...this.attendance[existingIdx], ...rec };
       } else {
@@ -2592,14 +2602,21 @@ class CloudStore {
     // Adopt the SERVER's rows (authoritative id/content) wherever a post
     // succeeded — surface any FAILED post loudly (a failing save must never
     // disappear into the sheet's next fetch)
-    results.forEach((r) => {
+    const failedMessages: string[] = [];
+    results.forEach((r, i) => {
+      const rec = recs[i];
       if (r.status === 'rejected') {
-        console.error('[CloudStore] recordAttendance FAILED:', (r as PromiseRejectedResult).reason?.message || r.reason);
+        const msg = (r as PromiseRejectedResult).reason?.message || String(r.reason);
+        console.error('[CloudStore] recordAttendance FAILED:', rec?.employeeName, rec?.date, msg);
+        failedMessages.push(`${rec?.employeeName || 'unknown'} (${rec?.date}): ${msg}`);
       }
       const created = r.status === 'fulfilled' ? r.value?.data : undefined;
       if (created?.id && created.employeeId && created.date) {
         const idx = this.attendance.findIndex(
-          (a) => a.employeeId === created.employeeId && a.date === created.date
+          (a) =>
+            a.employeeId === created.employeeId &&
+            a.date === created.date &&
+            (a.shift || 'day') === shiftOf(created)
         );
         if (idx >= 0) {
           this.attendance[idx] = created;
@@ -2608,6 +2625,15 @@ class CloudStore {
     });
     if (recs.length > 0) {
       this.notify();
+    }
+    // A FAILED post must be loud (2026-12-02): the in-memory row merged, a
+    // wage accrual may even exist, but the DB row is missing — the grid
+    // (a DB read) shows nothing and the split-brain confuses the operator.
+    if (failedMessages.length > 0) {
+      alert(
+        `Attendance save FAILED for ${failedMessages.length} record(s) — they are NOT saved.\n\n` +
+        failedMessages.slice(0, 5).join('\n')
+      );
     }
   }
 

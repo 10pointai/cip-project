@@ -29,7 +29,8 @@ import { PartyDetailModal } from './components/parties/PartyDetailModal';
 import { BackendStatusModal } from './components/common/BackendStatusModal';
 import { ToastProvider, useToast } from './components/common/Toast';
 import { M3ThemeProvider, useM3Theme } from './design-system';
-import { Party, UserPermissions } from './types';
+import { Party, PaymentMode, UserPermissions } from './types';
+import { api } from './services/api';
 import { formatCurrency } from './utils/formatters';
 
 function AppContent() {
@@ -329,6 +330,37 @@ function AppContent() {
     showToast('Party created successfully!');
   };
 
+  // QUICK PARTY CREATE (2026-12-02): the SALES form's "Create New Party"
+  // flow — a minimal legal-name-only party (type 'customer', category
+  // 'Private Developer', zero balances/limits; everything else is filled in
+  // from Party Directory later). Created straight against POST /api/parties
+  // (manage_parties-gated), then the parties cache reloads so the
+  // server-minted id is available for instant selection in the form.
+  const handleQuickCreateParty = async (legalName: string): Promise<{ party?: Party; error?: string }> => {
+    try {
+      const res = await api.createParty({
+        name: legalName.trim(),
+        type: 'customer',
+        category: 'Private Developer',
+        contactPerson: '',
+        phone: '',
+        address: { street: '', city: '', state: '', stateCode: '', pincode: '' },
+        paymentTermsDays: 0,
+        creditLimit: 0,
+        openingBalance: 0,
+        openingBalanceType: 'to_pay',
+        isActive: true,
+      } as any);
+      const created = res?.data;
+      if (!created?.id) return { error: 'Party creation failed. Please try again.' };
+      await db.loadCollections(['parties']);
+      showToast('Party created successfully!');
+      return { party: created };
+    } catch (err: any) {
+      return { error: err?.message || 'Failed to create the party.' };
+    }
+  };
+
   const handleAddPartiesBulk = (partiesData: any[]) => {
     const created = db.addPartiesBulk(partiesData);
     showToast(`Successfully added ${created.length} parties to directory!`);
@@ -350,9 +382,7 @@ function AppContent() {
 
   const handleRecordPayment = (data: any) => {
     const voucherNumber = `${settings.prefixes.paymentReceipt}${Math.floor(1000 + Math.random() * 9000)}`;
-    const party = parties.find((p) => p.id === data.partyId);
-
-    db.addTransaction({
+    const party = parties.find((p) => p.id === data.partyId);    db.addTransaction({
       voucherNumber,
       partyId: data.partyId,
       partyName: party?.name || 'Party',
@@ -369,6 +399,37 @@ function AppContent() {
     });
 
     showToast(`Payment of ${formatCurrency(data.amount, settings.currency.symbol)} recorded!`);
+  };
+
+  // AUTO PAYMENT-IN (2026-12-02): bulk sales creation picking a CASH/BANK
+  // account keeps the plain credit sale flow untouched and additionally
+  // posts ONE payment_in voucher per money-stage document into that
+  // account, for the document's grand total — the sale books the
+  // receivable on the party ledger, this voucher books the receipt against
+  // it (the voucher carries the RST number as its reference).
+  const handleAutoPaymentIn = (data: {
+    partyId: string; amount: number; date: string; accountId: string;
+    paymentMode?: PaymentMode; saleNumber?: string;
+  }) => {
+    const party = parties.find((p) => p.id === data.partyId);
+    const account = accounts.find((a) => a.id === data.accountId);
+    const voucherNumber = `${settings.prefixes.paymentReceipt}${Math.floor(1000 + Math.random() * 9000)}`;
+    db.addTransaction({
+      voucherNumber,
+      partyId: data.partyId,
+      partyName: party?.name || 'Party',
+      partyType: party?.type || 'customer',
+      type: 'payment_in',
+      amount: data.amount,
+      date: data.date,
+      accountId: data.accountId,
+      accountName: account?.name,
+      paymentMode: data.paymentMode || 'bank_transfer',
+      referenceNumber: data.saleNumber,
+      description: data.saleNumber ? `Auto-received against RST ${data.saleNumber}` : 'Auto-received against sales order',
+      status: 'paid',
+    });
+    showToast(`Payment-in of ${formatCurrency(data.amount, settings.currency.symbol)} booked into ${account?.name || 'account'}${data.saleNumber ? ` for RST ${data.saleNumber}` : ''}.`);
   };
 
   const handleUpdateSettings = (newSettings: any) => {
@@ -623,6 +684,8 @@ function AppContent() {
               onAddSaleStage={handleAddSaleStage}
               onDeleteSale={handleDeleteSale}
               onOpenCreateInvoice={handleOpenCreateInvoice}
+              onQuickCreateParty={hasPermission('manage_parties') ? handleQuickCreateParty : undefined}
+              onAutoPaymentIn={handleAutoPaymentIn}
               onAddPurchase={handleAddPurchase}
               onUpdatePurchase={handleUpdatePurchase}
               onAddPurchaseStage={handleAddPurchaseStage}
@@ -647,6 +710,7 @@ function AppContent() {
               onUpdateSale={handleUpdateSale}
               onAddSaleStage={handleAddSaleStage}
               onDeleteSale={handleDeleteSale}
+              onAutoPaymentIn={handleAutoPaymentIn}
               onAddPurchase={handleAddPurchase}
               onUpdatePurchase={handleUpdatePurchase}
               onAddPurchaseStage={handleAddPurchaseStage}

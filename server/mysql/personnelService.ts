@@ -114,6 +114,10 @@ export async function fetchAttendanceDirect(filters?: {
     employeeName: att.employee_name || '',
     date: att.date,
     status: att.status,
+    // SHIFT (2026-12-02): the grid/sheet key records per shift — a missing
+    // mapping here made EVERY row look like a day-shift record, so night
+    // saves rendered on the day row.
+    shift: att.shift === 'night' ? 'night' : undefined,
     // EmployeeAttendance field names — the sheet/timesheet read these
     checkInTime: att.in_time || undefined,
     checkOutTime: att.out_time || undefined,
@@ -417,28 +421,60 @@ export async function deleteEmployeeDirect(id: string): Promise<boolean> {
 // (NOT NULL, no default) — the current write paths don't send it, so every
 // insert fails. Checked PROACTIVELY (once) at the first attendance write:
 // the stale column is dropped; if the drop is blocked, it is made nullable
-// as a fallback so inserts always succeed.
-let attendanceSchemaChecked = false;
-async function ensureAttendanceSchemaHealthy(): Promise<void> {
-  if (attendanceSchemaChecked) return;
-  attendanceSchemaChecked = true;
-  try {
-    const cols = await executeMysqlQuery('SHOW COLUMNS FROM attendance');
-    const names = (cols || []).map((c: any) => c.Field || c.field || c.name);
-    if (names.includes('employee_name')) {
-      try {
-        await executeMysqlQuery('ALTER TABLE attendance DROP COLUMN employee_name');
-        console.log('[MySQL Heal] Dropped stale attendance.employee_name column (JOIN-based display now).');
-      } catch (dropErr: any) {
-        console.warn('[MySQL Heal] DROP failed, making employee_name nullable instead:', dropErr.message);
-        await executeMysqlQuery(
-          "ALTER TABLE attendance MODIFY COLUMN employee_name VARCHAR(255) NULL DEFAULT NULL"
-        );
-        console.log('[MySQL Heal] attendance.employee_name is now nullable — writes succeed.');
-      }
+// as a fallback so inserts always succeed. SHIFT (2026-12-02): older tables
+// also gain the `shift` column here.
+//
+// CONCURRENCY-SAFE (2026-12-02 fix): the daily sheet saves ~N records in
+// PARALLEL; the old boolean flag flipped synchronously at function entry, so
+// the first caller started the (awaited) ALTER while every concurrent caller
+// skipped the heal and wrote `shift` BEFORE the column existed —
+// "Unknown column 'shift'" and SILENTLY LOST RECORDS (the batch save only
+// logged failures). The heal is now a SHARED in-flight promise: every
+// concurrent writer awaits the same run; a failed heal resets so the next
+// write retries.
+let attendanceSchemaHealPromise: Promise<void> | null = null;
+function ensureAttendanceSchemaHealthy(): Promise<void> {
+  if (!attendanceSchemaHealPromise) {
+    attendanceSchemaHealPromise = runAttendanceSchemaHeal().catch((err: any) => {
+      console.warn('[MySQL Heal] attendance schema check skipped:', err?.message);
+      // A failed check must retry on the next write, not stay "done"
+      attendanceSchemaHealPromise = null;
+    });
+  }
+  return attendanceSchemaHealPromise;
+}
+
+async function runAttendanceSchemaHeal(): Promise<void> {
+  const cols = await executeMysqlQuery('SHOW COLUMNS FROM attendance');
+  const names = (cols || []).map((c: any) => c.Field || c.field || c.name);
+  if (names.includes('employee_name')) {
+    try {
+      await executeMysqlQuery('ALTER TABLE attendance DROP COLUMN employee_name');
+      console.log('[MySQL Heal] Dropped stale attendance.employee_name column (JOIN-based display now).');
+    } catch (dropErr: any) {
+      console.warn('[MySQL Heal] DROP failed, making employee_name nullable instead:', dropErr.message);
+      await executeMysqlQuery(
+        "ALTER TABLE attendance MODIFY COLUMN employee_name VARCHAR(255) NULL DEFAULT NULL"
+      );
+      console.log('[MySQL Heal] attendance.employee_name is now nullable — writes succeed.');
     }
-  } catch (err: any) {
-    console.warn('[MySQL Heal] attendance schema check skipped:', err.message);
+  }
+  // SHIFT (2026-12-02): older live tables lack the shift column — add it
+  // (default 'day', every pre-shift record is a day-shift record).
+  if (!names.includes('shift')) {
+    try {
+      await executeMysqlQuery(
+        "ALTER TABLE attendance ADD COLUMN shift VARCHAR(8) NULL DEFAULT 'day'"
+      );
+      console.log('[MySQL Heal] attendance.shift column added (day|night key dimension).');
+    } catch (shiftErr: any) {
+      // Another connection may have added it mid-flight (concurrent heals) —
+      // a duplicate-column error means the column is there, which is fine.
+      if (!String(shiftErr.message || '').toLowerCase().includes('duplicate column')) {
+        throw shiftErr;
+      }
+      console.log('[MySQL Heal] attendance.shift already added by a concurrent heal.');
+    }
   }
 }
 
@@ -447,19 +483,30 @@ function isStaleNameColumnError(err: any): boolean {
     String(err?.message || '').includes("doesn't have a default value");
 }
 
+function isMissingShiftColumnError(err: any): boolean {
+  return String(err?.message || '').toLowerCase().includes('unknown column') &&
+    String(err?.message || '').toLowerCase().includes("'shift'");
+}
+
+function isAttendanceSchemaDriftError(err: any): boolean {
+  return isStaleNameColumnError(err) || isMissingShiftColumnError(err);
+}
+
 export async function updateAttendanceDirect(attData: any, actorId?: string): Promise<EmployeeAttendance> {
   const att = serverDb.recordAttendance(attData, actorId);
   if (!isMysqlConfigured()) return att;
 
-  // Proactive schema heal BEFORE the first write of this server process
+  // Proactive schema heal BEFORE the first write of this server process —
+  // shared promise: concurrent batch writers all await the SAME heal.
   await ensureAttendanceSchemaHealthy();
 
   try {
     await persistAttendanceRow(att, actorId);
   } catch (err: any) {
-    if (isStaleNameColumnError(err)) {
-      // Reactive safety net (e.g. the process started before the live check)
-      attendanceSchemaChecked = false;
+    if (isAttendanceSchemaDriftError(err)) {
+      // Reactive safety net (e.g. the process started before the live check,
+      // or a writer raced the heal in an old deploy): re-heal and retry once.
+      attendanceSchemaHealPromise = null;
       await ensureAttendanceSchemaHealthy();
       await persistAttendanceRow(att, actorId);
     } else {
@@ -469,21 +516,23 @@ export async function updateAttendanceDirect(attData: any, actorId?: string): Pr
   return att;
 }
 
-/** MySQL upsert per (employee_id, date) — update existing, else idempotent insert. */
+/** MySQL upsert per (employee_id, date, SHIFT) — update existing, else
+ *  idempotent insert. Legacy rows carry no shift ⇒ treated as 'day'. */
 async function persistAttendanceRow(att: EmployeeAttendance, actorId?: string): Promise<void> {
+  const shift = att.shift || 'day';
   // Correct TABLE (`attendance` — the old code wrote `employee_attendance`,
-  // which does not exist, so every attendance POST failed with MySQL on) and
-  // CORRECT columns (`in_time/out_time/work_hours` per the schema). UPSERT per
-  // (employee_id, date): update the existing row when there is one.
+  // which does not exist, so every attendance POST failed with MySQL on).
+  // UPSERT per (employee_id, date, shift): update the existing row when there
+  // is one so the day-shift and night-shift saves never overwrite each other.
   const existing = await executeMysqlOne(
-    'SELECT id FROM attendance WHERE employee_id = ? AND date = ?',
-    [att.employeeId, att.date]
+    'SELECT id FROM attendance WHERE employee_id = ? AND date = ? AND (shift = ? OR shift IS NULL)',
+    [att.employeeId, att.date, shift]
   );
 
   if (existing) {
     await executeMysqlQuery(
       `UPDATE attendance SET
-        status = ?, in_time = ?, out_time = ?, work_hours = ?, overtime_hours = ?,
+        status = ?, shift = ?, in_time = ?, out_time = ?, work_hours = ?, overtime_hours = ?,
         notes = ?,
         updated_by_id = COALESCE(?, updated_by_id),
         created_by_id = COALESCE(created_by_id, ?),
@@ -491,6 +540,7 @@ async function persistAttendanceRow(att: EmployeeAttendance, actorId?: string): 
       WHERE id = ?`,
       [
         att.status,
+        shift,
         att.checkInTime || null,
         att.checkOutTime || null,
         att.totalHoursWorked || 0,
@@ -508,11 +558,12 @@ async function persistAttendanceRow(att: EmployeeAttendance, actorId?: string): 
     // lands second merge (not collide on attendance.PRIMARY)
     await executeMysqlQuery(
       `INSERT INTO attendance (
-        id, employee_id, date, status, in_time, out_time,
+        id, employee_id, date, status, shift, in_time, out_time,
         work_hours, overtime_hours, notes, created_by_id, updated_by_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         status=VALUES(status),
+        shift=VALUES(shift),
         in_time=VALUES(in_time), out_time=VALUES(out_time),
         work_hours=VALUES(work_hours), overtime_hours=VALUES(overtime_hours),
         notes=VALUES(notes),
@@ -524,6 +575,7 @@ async function persistAttendanceRow(att: EmployeeAttendance, actorId?: string): 
         att.employeeId,
         att.date,
         att.status,
+        shift,
         att.checkInTime || null,
         att.checkOutTime || null,
         att.totalHoursWorked || 0,

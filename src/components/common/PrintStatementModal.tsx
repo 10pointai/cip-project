@@ -58,9 +58,9 @@ export function PrintStatementModal({
   return (
     <div
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--color-scrim)]/40 backdrop-blur-xs"
+      className="print-document-scrim fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--color-scrim)]/40 backdrop-blur-xs"
     >
-      <div className="bg-[var(--color-surface-container-lowest)] w-full max-w-4xl rounded-[28px] shadow-2xl border border-[var(--color-outline-variant)] overflow-hidden flex flex-col max-h-[95vh]">
+      <div className="print-document-panel bg-[var(--color-surface-container-lowest)] w-full max-w-4xl rounded-[28px] shadow-2xl border border-[var(--color-outline-variant)] overflow-hidden flex flex-col max-h-[95vh]">
         {/* Action Header (Hidden during print) */}
         <div className="print:hidden flex items-center justify-between px-6 py-4 border-b border-[var(--color-outline-variant)] bg-[var(--color-surface-container)]">
           <div className="flex items-center gap-2">
@@ -85,7 +85,7 @@ export function PrintStatementModal({
         </div>
 
         {/* Printable Document Container */}
-        <div id="printable-statement" className="p-8 overflow-y-auto bg-white text-slate-900 space-y-6">
+        <div id="printable-statement" className="printable-document p-8 overflow-y-auto bg-white text-slate-900 space-y-6">
           {/* Company Header */}
           <div className="border-b-2 border-slate-800 pb-6">
             <div className="flex justify-between items-start">

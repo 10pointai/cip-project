@@ -21,6 +21,7 @@ import {
   Truck,
   Building,
   User,
+  UserPlus,
   Printer,
   Download,
   Check,
@@ -115,6 +116,15 @@ interface OrdersViewProps {
   onDeleteSale: (id: string) => boolean;
   /** Open the global Create-Invoice flow (party preset when given) */
   onOpenCreateInvoice?: (partyId?: string) => void;
+  /** QUICK PARTY CREATE (2026-12-02): minimal legal-name-only party
+   *  creation from the sales form's party dropdown; resolves with the
+   *  server-minted party (caller reloads the parties cache). Omitted when
+   *  the operator lacks manage_parties — the option does not render. */
+  onQuickCreateParty?: (legalName: string) => Promise<{ party?: Party; error?: string }>;
+  /** AUTO PAYMENT-IN (2026-12-02): posts one payment_in voucher into the
+   *  chosen Cash/Bank account for a money-stage document's grand total
+   *  (bulk-create batch settlement — the sale itself stays credit-flow). */
+  onAutoPaymentIn?: (pay: { partyId: string; amount: number; date: string; accountId: string; paymentMode?: string; saleNumber?: string }) => void;
   onAddPurchase: (payload: any) => any;
   onUpdatePurchase: (id: string, updates: any) => any;
   onAddPurchaseStage: (id: string, stageInput: any) => any;
@@ -139,6 +149,8 @@ export function OrdersView({
   onAddSaleStage,
   onDeleteSale,
   onOpenCreateInvoice,
+  onQuickCreateParty,
+  onAutoPaymentIn,
   onAddPurchase,
   onUpdatePurchase,
   onAddPurchaseStage,
@@ -172,6 +184,45 @@ export function OrdersView({
   const [isDetailOpen, setIsDetailOpen] = useState(false);
   const [selectedOrder, setSelectedOrder] = useState<OrderDisplay | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // QUICK CREATE PARTY (2026-12-02): the sales form's "Create New Party"
+  // dialog — legal name only; live-flags an exact-name duplicate on the
+  // parties master instead of creating it.
+  const [isQuickPartyOpen, setIsQuickPartyOpen] = useState(false);
+  const [quickPartyName, setQuickPartyName] = useState('');
+  const [quickPartyBusy, setQuickPartyBusy] = useState(false);
+  const [quickPartyError, setQuickPartyError] = useState<string | null>(null);
+  const quickPartyFlag = useMemo(() => {
+    const n = quickPartyName.trim().toLowerCase();
+    if (!n) return null;
+    return parties.find((p) => p.name.trim().toLowerCase() === n) || null;
+  }, [quickPartyName, parties]);
+  const openQuickParty = () => {
+    setQuickPartyName('');
+    setQuickPartyError(null);
+    setIsQuickPartyOpen(true);
+  };
+  const closeQuickParty = () => {
+    setIsQuickPartyOpen(false);
+    setQuickPartyError(null);
+  };
+  const handleQuickPartyConfirm = async () => {
+    const name = quickPartyName.trim();
+    if (!name || quickPartyFlag || quickPartyBusy || !onQuickCreateParty) return;
+    setQuickPartyBusy(true);
+    setQuickPartyError(null);
+    const res = await onQuickCreateParty(name);
+    setQuickPartyBusy(false);
+    if (res?.error) {
+      setQuickPartyError(res.error);
+      return;
+    }
+    if (res?.party?.id) {
+      // The freshly minted party is pre-selected in the sales form
+      setFormPartyId(res.party.id);
+      setIsQuickPartyOpen(false);
+    }
+  };
   const [formType, setFormType] = useState<OrderType>(fixedType || 'sales');
 
   // Form states
@@ -1846,9 +1897,7 @@ export function OrdersView({
                         ) : (
                           <div className="font-bold text-[var(--color-on-surface)]">
                             {formatCurrency(order.totalAmount)}
-                            <span className="block text-[9px] text-[var(--color-on-surface-variant)] font-semibold mt-0.5">
-                              GST Incl.
-                            </span>
+                            
                           </div>
                         )}
                       </td>
@@ -2138,6 +2187,12 @@ export function OrdersView({
                   title={(editingOrder || stageIssueCtx) ? 'Party is locked once the sale is created against it' : undefined}
                   value={formPartyId}
                   onChange={(e) => {
+                    // QUICK CREATE PARTY flow — opens the legal-name dialog
+                    // without disturbing the current selection
+                    if (e.target.value === '__create_new__') {
+                      openQuickParty();
+                      return;
+                    }
                     setFormPartyId(e.target.value);
                     // Pre-fill the drop site from the party's address once,
                     // leaving the operator free to edit it per sale
@@ -2156,6 +2211,9 @@ export function OrdersView({
                   }`}
                 >
                   <option value="">-- Choose Party --</option>
+                  {onQuickCreateParty && !editingOrder && !stageIssueCtx && (
+                    <option value="__create_new__">➕ Create New Party…</option>
+                  )}
                   {parties.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}{p.tradeName ? ` (${p.tradeName})` : ''} {p.gstin ? `| GSTIN: ${p.gstin}` : ''}
@@ -3080,6 +3138,8 @@ export function OrdersView({
         settings={settings}
         existingNumbers={knownDocNumbers}
         onAddSale={onAddSale}
+        onQuickCreateParty={onQuickCreateParty}
+        onAutoPaymentIn={onAutoPaymentIn}
       />
 
       {/* Add Purchase 3-Stage Workflow Modal */}
@@ -3103,6 +3163,73 @@ export function OrdersView({
           onAddPurchaseStage={onAddPurchaseStage}
           onCancelOrder={handleCancelPurchaseOrder}
         />
+      )}
+
+      {/* QUICK CREATE PARTY (2026-12-02) — minimal legal-name-only party
+          creation straight from the sales form's party dropdown; the new
+          party lands pre-selected in the form on success. Flags an
+          exact-name duplicate instead of creating it. */}
+      {isQuickPartyOpen && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-[var(--color-scrim)]/40 backdrop-blur-xs animate-in fade-in duration-200"
+          onClick={(e) => { if (e.target === e.currentTarget) closeQuickParty(); }}
+        >
+          <div className="w-full max-w-md bg-[var(--color-surface-container-lowest)] rounded-[28px] border border-[var(--color-outline-variant)] shadow-2xl p-6">
+            <h3 className="text-base font-bold text-[var(--color-on-surface)] flex items-center gap-2">
+              <UserPlus className="w-5 h-5 text-[var(--color-primary)]" /> Create a new Party
+            </h3>
+            <label className="block text-xs font-semibold text-[var(--color-on-surface-variant)] mt-4 mb-1">
+              Party Legal Name
+            </label>
+            <input
+              autoFocus
+              value={quickPartyName}
+              onChange={(e) => setQuickPartyName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !quickPartyFlag && quickPartyName.trim()) {
+                  e.preventDefault();
+                  handleQuickPartyConfirm();
+                }
+              }}
+              placeholder="Registered legal name (e.g. M/s …)"
+              className="w-full px-4 py-2.5 bg-[var(--color-surface-container-lowest)] border border-[var(--color-outline-variant)] rounded-2xl text-xs font-medium text-[var(--color-on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+            />
+            {quickPartyFlag && (
+              <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--color-warning-container)] bg-[var(--color-surface-container)]/70 px-3 py-2">
+                <p className="text-[11px]" style={{ color: 'var(--color-warning)' }}>
+                  A party named <strong>{quickPartyFlag.name}</strong> already exists.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => { setFormPartyId(quickPartyFlag.id); closeQuickParty(); }}
+                  className="text-[11px] font-bold text-[var(--color-primary)] hover:opacity-80 shrink-0"
+                >
+                  Select it
+                </button>
+              </div>
+            )}
+            {quickPartyError && (
+              <p className="text-[11px] text-[var(--color-error)] mt-2">{quickPartyError}</p>
+            )}
+            <div className="flex justify-end gap-2 mt-5">
+              <button
+                type="button"
+                onClick={closeQuickParty}
+                className="px-4 py-2 rounded-full text-xs font-semibold text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container-high)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!quickPartyName.trim() || Boolean(quickPartyFlag) || quickPartyBusy}
+                onClick={handleQuickPartyConfirm}
+                className="px-5 py-2 bg-[var(--color-primary)] text-[var(--color-on-primary)] text-xs font-bold rounded-full shadow-xs disabled:opacity-50"
+              >
+                {quickPartyBusy ? 'Creating…' : 'Create & Select'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
     </div>

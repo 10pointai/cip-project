@@ -75,6 +75,18 @@ itemsRouter.post('/', requirePermission('manage_inventory'), async (req: Authent
     if (!itemData.name || !itemData.code || !itemData.unit) {
       return res.status(400).json({ success: false, error: 'Name, Code, and Unit are required' });
     }
+    // SKU UNIQUENESS (user rule 2026-12-02): the code identifies the catalog
+    // row — a case-insensitive duplicate against the items master refuses
+    // the create (409) before anything writes.
+    const skuDup = (await fetchItemsDirect({})).find(
+      (i) => String(i.code || '').toUpperCase() === String(itemData.code).trim().toUpperCase()
+    );
+    if (skuDup) {
+      return res.status(409).json({
+        success: false,
+        error: `Item code / SKU "${skuDup.code}" is already used by "${skuDup.name}". Pick a different code.`,
+      });
+    }
     // WRITE SCOPE (user rule 2026-10-30): a restricted user may attach their
     // item ONLY to assigned locations.
     const scope = resolveInventoryScope(req.user);

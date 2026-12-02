@@ -421,6 +421,10 @@ export function EmployeesView({ focusEmployeeId, onFocusHandled, onProfileBack }
       {activeTab === 'attendance' && (
         <AttendanceInOutView
           employees={activeEmployees}
+          onOpenEmployeeProfile={(employeeId) => {
+            const emp = employees.find((e) => e.id === employeeId);
+            if (emp) setDetailEmployee(emp);
+          }}
           onSaveDailyAttendance={async (records) => {
             // Await the actual posts so the sheet re-fetches only CONFIRMED data
             await db.bulkAddAttendance(records);

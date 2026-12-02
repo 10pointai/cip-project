@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   X,
   Package,
@@ -122,6 +122,23 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
 
   const isProduct = type === 'product';
 
+  // SKU UNIQUENESS (2026-12-02, user rule): the typed code is checked LIVE
+  // against the items master — codes are saved upper-cased, so the match is
+  // case-insensitive; the row's own item is excluded while editing. A
+  // duplicate flags under the field immediately AND blocks the save (the
+  // server refuses the create with 409 as the backstop).
+  const codeDuplicate = useMemo<Item | null>(() => {
+    const typed = code.trim().toUpperCase();
+    if (!typed) return null;
+    try {
+      return localDb.getItems().find(
+        (i) => String(i.code || '').trim().toUpperCase() === typed && i.id !== initialItem?.id
+      ) || null;
+    } catch {
+      return null;
+    }
+  }, [code, initialItem]);
+
   // The STRICT global diesel rate (app_defaults 'diesel_rate') — the item
   // form reads it for the diesel pricing lock + opening valuation.
   const dieselRateDefault = (() => {
@@ -231,6 +248,12 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     }
     if (!code.trim()) {
       setError('Item code / SKU is required.');
+      return;
+    }
+    // SKU DUPLICATE BLOCK (2026-12-02): re-checked at save (the master may
+    // have moved since the last keystroke) — the item is not created.
+    if (codeDuplicate) {
+      setError(`Item code / SKU "${codeDuplicate.code}" is already used by "${codeDuplicate.name}". Pick a different code.`);
       return;
     }
     if (!categoryId) {
@@ -439,11 +462,22 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                     setCode(e.target.value.toUpperCase());
                     setError('');
                   }}
-                  className={`w-full px-4 py-2 bg-[var(--color-surface-container-lowest)] border border-[var(--color-outline-variant)] rounded-full text-xs font-mono uppercase font-bold text-[var(--color-on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)] ${
+                  className={`w-full px-4 py-2 bg-[var(--color-surface-container-lowest)] border border-[var(--color-outline-variant)] rounded-full text-xs font-mono uppercase font-bold text-[var(--color-on-surface)] focus:outline-none focus:ring-2 ${
                     initialItem ? 'opacity-60 cursor-not-allowed' : ''
+                  } ${
+                    codeDuplicate
+                      ? 'border-[var(--color-error)] ring-2 ring-[var(--color-error)]'
+                      : 'focus:ring-[var(--color-primary)]'
                   }`}
                   required
                 />
+                {/* LIVE SKU DUPLICATE FLAG (2026-12-02): as you type — the
+                    save button is disabled while a duplicate code stands */}
+                {codeDuplicate && !initialItem && (
+                  <p className="text-[10px] text-[var(--color-error)] mt-1 ml-2 font-semibold">
+                    SKU "{codeDuplicate.code}" already exists ({codeDuplicate.name}) — pick a different code.
+                  </p>
+                )}
                 {initialItem ? (
                   <p className="text-[10px] text-[var(--color-on-surface-variant)] mt-1 ml-2 flex items-center gap-1">
                     <Lock className="w-3 h-3" /> Item code is locked once the item is created.
@@ -877,7 +911,9 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
               </button>
               <button
                 type="submit"
-                className="flex items-center gap-1.5 px-6 py-2.5 bg-[var(--color-primary)] hover:opacity-95 text-[var(--color-on-primary)] font-medium text-xs rounded-full shadow-xs transition-all hover:scale-[1.01] active:scale-[0.99]"
+                disabled={Boolean(codeDuplicate)}
+                title={codeDuplicate ? `SKU "${codeDuplicate.code}" is already in use` : undefined}
+                className="flex items-center gap-1.5 px-6 py-2.5 bg-[var(--color-primary)] hover:opacity-95 text-[var(--color-on-primary)] font-medium text-xs rounded-full shadow-xs transition-all hover:scale-[1.01] active:scale-[0.99] disabled:opacity-40 disabled:hover:scale-100 disabled:cursor-not-allowed"
               >
                 <Check className="w-4 h-4" />
                 {initialItem ? 'Update Item' : 'Save Item to Catalog'}

@@ -94,11 +94,17 @@ body {
 }
 
 @media print {
+  @page {
+    /* Slim page margins — content starts near the top edge and the paper's
+       left/right edges (the browser's default ~1cm+ print inset replaced). */
+    margin: 8mm 8mm 10mm;
+  }
+
   body {
     background: #ffffff !important;
     color: #000000 !important;
   }
-  
+
   header, aside, .print\:hidden {
     display: none !important;
   }
@@ -109,10 +115,53 @@ body {
     max-width: 100% !important;
   }
 
-  #printable-statement {
+  /* PRINT ONLY THE DOCUMENT (2026-12-02): when a document-modal tab is open,
+     every element that neither CONTAINS the printable document nor lives
+     inside it is removed from the print layout — the app behind the modal
+     can never leak onto the paper, and with all preceding content
+     display:none the document starts at the very top of page 1, in normal
+     flow (multi-page documents paginate correctly). */
+  body *:not(:has(.printable-document)):not(.printable-document):not(.printable-document *) {
+    display: none !important;
+  }
+
+  .printable-document {
     padding: 0 !important;
     border: none !important;
     box-shadow: none !important;
+    /* The screen modal scrolls its document inside a 95vh panel; on paper it
+       must flow free or content past the fold is clipped off the first page. */
+    overflow: visible !important;
+    max-height: none !important;
+  }
+
+  /* Document-modal chrome resets (2026-12-02): the invoice / statement modals
+     render inside a centered fixed scrim whose panel carries the app's
+     rounded / shadow / max-width styling — ALL of that must vanish on paper.
+     The scrim goes static and unpadded (kills the print centering offset),
+     the panel drops its chrome so the document claims the full page width
+     from the very top. */
+  .print-document-scrim {
+    position: static !important;
+    display: block !important;
+    padding: 0 !important;
+    background: none !important;
+    backdrop-filter: none !important;
+  }
+
+  .print-document-panel {
+    max-width: 100% !important;
+    max-height: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+  }
+
+  #printable-statement,
+  #printable-statement * {
+    box-shadow: none !important;
+    text-shadow: none !important;
   }
 }
 

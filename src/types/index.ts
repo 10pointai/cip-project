@@ -1056,9 +1056,13 @@ export interface EmployeeAttendance {
   employeeName: string;
   date: string; // YYYY-MM-DD
   status: 'present' | 'absent' | 'half_day' | 'leave' | 'late' | 'early_exit' | 'holiday';
-  checkInTime?: string; // HH:mm
-  checkOutTime?: string; // HH:mm
-  totalHoursWorked?: number; // e.g. 9.25
+  /** SHIFT (2026-12-02): the record's shift — 'day' (legacy default) or
+   *  'night'. Attendance is keyed per (employee, date, SHIFT): one record
+   *  per shift per day; the grid draws a row per shift. */
+  shift?: 'day' | 'night';
+  checkInTime?: string; // HH:mm  (RETIRED 2026-12-02 — legacy data only)
+  checkOutTime?: string; // HH:mm (RETIRED 2026-12-02 — legacy data only)
+  totalHoursWorked?: number; // e.g. 9.25 (RETIRED 2026-12-02)
   shiftName?: string; // e.g. "Day Shift (08:30 - 17:30)"
   punchLogs?: AttendancePunchLog[];
   notes?: string;

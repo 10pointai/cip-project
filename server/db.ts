@@ -6303,17 +6303,23 @@ class ServerLocalDatabase {
   }
 
   public recordAttendance(data: Omit<EmployeeAttendance, 'id'>, actorId?: string): EmployeeAttendance {
-    // UPSERT per (employee, date): the attendance sheet saves the whole day
-    // repeatedly — a re-save must merge into the existing row, not mint a
-    // duplicate that prefill/one-day reads would trip over. Only PROVIDED
-    // fields merge (a partial save must not null saved times) and the
-    // client's optimistic id never replaces the server's.
+    // UPSERT per (employee, date, SHIFT): the attendance grid saves Day and
+    // Night shifts as SEPARATE records for the same date (2026-12-02) — a
+    // re-save must merge into the existing row of ITS OWN shift, not mint a
+    // duplicate or wipe the other shift. Legacy rows (no shift) are 'day'.
+    // Only PROVIDED fields merge (a partial save must not null saved legacy
+    // times) and the client's optimistic id never replaces the server's.
     const { id: _postedId, ...payload } = (data as any) || {};
+    const shift = payload.shift === 'night' ? 'night' : 'day';
     const idx = this.data.attendance.findIndex(
-      (a) => a.employeeId === payload.employeeId && a.date === payload.date
+      (a) => a.employeeId === payload.employeeId && a.date === payload.date && (a.shift || 'day') === shift
     );
     if (idx >= 0) {
       const merged: EmployeeAttendance = { ...this.data.attendance[idx] };
+      Object.keys(payload).forEach((k) => {
+        if (payload[k] !== undefined) (merged as any)[k] = payload[k];
+      });
+      merged.shift = shift;
       Object.keys(payload).forEach((k) => {
         if (payload[k] !== undefined) (merged as any)[k] = payload[k];
       });
@@ -6332,6 +6338,7 @@ class ServerLocalDatabase {
     }
     const newAtt = {
       ...payload,
+      shift,
       id: `att-${Date.now()}`,
       createdById: actorId || (payload as any).createdById,
       updatedById: actorId || (payload as any).updatedById,
@@ -6541,8 +6548,7 @@ class ServerLocalDatabase {
     return true;
   }
 
-  /**
-   * Wage accrual engine — idempotent (deterministic row ids, re-run safe):
+  /** Wage accrual engine — idempotent (deterministic row ids, re-run safe):
    *   DAILY wagers:  for every day with a marked attendance record,
    *     present / late / early_exit → full salaryBase; half_day → half;
    *     absent → no row (no pay).
@@ -6550,13 +6556,25 @@ class ServerLocalDatabase {
    *     month: full salaryBase MINUS per-day deductions for absent (full
    *     day) and half_day (half day); every other day — incl. holiday — pays.
    * Attendance edits flow through: re-running updates the locked rows' amounts.
-   * Reads where ledger balance matters (GET /employees/ledger) call this first.
-   */
+   * SHIFT COMBINE (2026-12-02): a day may carry TWO records (day + night
+   * shift). Wages are per CALENDAR DAY: one accrual row per (emp, date),
+   * full-pay if ANY shift record is full-pay, else half if any half_day,
+   * else no pay. The monthly engine likewise counts absent/half-day per
+   * DATE — a second shift record can never double-bill or double-deduct. */
   public async ensureWageAccruals(): Promise<void> {
     const now = new Date();
     const todayStr = now.toISOString().split('T')[0];
     const employees = this.data.employees || [];
     const attendance = this.data.attendance || [];
+
+    // Per (emp, date) the COMBINED day status across all shift records.
+    const combineDayStatus = (records: EmployeeAttendance[]): 'full' | 'half' | 'none' => {
+      if (records.some((a) =>
+        a.status === 'present' || a.status === 'late' || a.status === 'early_exit' || a.status === 'holiday'
+      )) return 'full';
+      if (records.some((a) => a.status === 'half_day')) return 'half';
+      return 'none';
+    };
 
     for (const emp of employees) {
       const rate = Number(emp.salaryBase) || 0;
@@ -6564,14 +6582,20 @@ class ServerLocalDatabase {
 
       if (emp.salaryType === 'daily') {
         const dailyRate = rate;
+        // The shift records grouped by DATE — wages accrue per calendar day.
+        const byDate = new Map<string, EmployeeAttendance[]>();
         for (const att of attendance) {
           if (att.employeeId !== emp.id) continue;
           if (att.date > todayStr) continue;
-          const fullDay = att.status === 'present' || att.status === 'late' || att.status === 'early_exit' || att.status === 'holiday';
-          const halfDay = att.status === 'half_day';
-          const amount = fullDay ? dailyRate : halfDay ? Number((dailyRate / 2).toFixed(2)) : 0;
+          const list = byDate.get(att.date) || [];
+          list.push(att);
+          byDate.set(att.date, list);
+        }
+        for (const [date, records] of byDate) {
+          const combined = combineDayStatus(records);
+          const amount = combined === 'full' ? dailyRate : combined === 'half' ? Number((dailyRate / 2).toFixed(2)) : 0;
           const exist = (this.data.employeeLedgerTransactions || []).find(
-            (t) => t.type === 'wage_accrual' && t.employeeId === emp.id && t.date === att.date
+            (t) => t.type === 'wage_accrual' && t.employeeId === emp.id && t.date === date
           );
           if (amount <= 0) {
             if (exist) {
@@ -6581,12 +6605,12 @@ class ServerLocalDatabase {
             continue;
           }
           const accrual: EmployeeLedgerTransaction = {
-            id: `wag-${emp.id}-${att.date}`,
+            id: `wag-${emp.id}-${date}`,
             employeeId: emp.id,
-            date: att.date,
+            date,
             type: 'wage_accrual',
             amount,
-            reason: `Daily wage — ${att.status.replace('_', ' ')}`,
+            reason: `Daily wage — ${combined === 'full' ? 'present' : 'half day'}`,
             source: 'accrual_engine',
             createdAt: exist?.createdAt || new Date(this.nextLedgerMs()).toISOString(),
           };
@@ -6625,8 +6649,25 @@ class ServerLocalDatabase {
         if (emp.joiningDate > prevMonthEnd) continue;
         const accrualDate = firstOfThisMonth;
         const atts = attendance.filter((a) => a.employeeId === emp.id && a.date.startsWith(prevMonth));
-        const absents = atts.filter((a) => a.status === 'absent').length;
-        const halves = atts.filter((a) => a.status === 'half_day').length;
+        // SHIFT COMBINE (2026-12-02): absent/half-day counted per DATE, not
+        // per record — two shift records on one day can never double-deduct.
+        const attsByDate = new Map<string, EmployeeAttendance[]>();
+        for (const a of atts) {
+          const list = attsByDate.get(a.date) || [];
+          list.push(a);
+          attsByDate.set(a.date, list);
+        }
+        const absents = Array.from(attsByDate.values()).filter(
+          (records) => records.every((a) => a.status === 'absent')
+        ).length;
+        const halves = Array.from(attsByDate.values()).filter(
+          (records) =>
+            !records.every((a) => a.status === 'absent') &&
+            records.some((a) => a.status === 'half_day') &&
+            !records.some((a) =>
+              a.status === 'present' || a.status === 'late' || a.status === 'early_exit' || a.status === 'holiday'
+            )
+        ).length;
         const perDay = rate / daysInPrevMonth;
         // A mid-month joiner earns only from his joining date (unmarked days
         // before joining neither exist in attendance nor count as paid)

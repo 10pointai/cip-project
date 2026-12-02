@@ -42,21 +42,32 @@ const FILTER_TABS: Array<{ id: FilterChip; label: string }> = [
   { id: 'payments_out', label: 'Payments Out' },
 ];
 
-// Per-stage-category color coding of the Stages column (user rule):
-//   Quotation / RFQ          -> light blue
-//   Sales Order / Purchase Order (+ legacy delivery note) -> yellow-orange
-//   GST Invoice / Goods Receiving                          -> green
+// Per-stage-category color coding of the Stages column — SALES stages now
+// mirror the SALES TABLE badges exactly (2026-12-02, user rule):
+//   Quotation         -> neutral grey (sales table's quotation tone)
+//   Sales Order       -> green success-container (was yellow-orange)
+//   Proforma Invoice  -> blue primary-container
+//   Delivery Note     -> tertiary-container
+//   Sales Invoice     -> green success-container
+// Purchase stages keep their established ledger tones.
 function stagePillTone(stageType: string): string {
   switch (stageType) {
+    // SALES stages — parity with the sales table's stageColors map:
+    case 'quotation':
+      return 'bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)] border border-[var(--color-outline-variant)]';
     case 'sales_order':
-    case 'purchase_order':
-    case 'delivery_note':
-      return 'bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]';
     case 'sales_invoice':
+      return 'bg-[var(--color-success-container)] text-[var(--color-on-success-container)] border border-[var(--color-success)]/20';
+    case 'proforma_invoice':
+      return 'bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)] border border-[var(--color-primary)]/20';
+    case 'delivery_note':
+      return 'bg-[var(--color-tertiary-container)] text-[var(--color-on-tertiary-container)] border border-[var(--color-tertiary)]/20';
+    // PURCHASE stages — unchanged ledger tones
+    case 'purchase_order':
     case 'goods_receipt':
       return 'bg-[var(--color-success-container)] text-[var(--color-on-success-container)]';
     default:
-      // quotation / rfq / proforma_invoice (legacy)
+      // rfq / legacy
       return 'bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)]';
   }
 }
@@ -143,9 +154,11 @@ export function PartyStatementLedger({
         </div>
       </div>
 
-      {/* Ledger Table — NO container scroll: the page scrolls and the header
-          rides sticky beneath the app header (max rows real estate) */}
-      <div>
+      {/* Ledger Table — HORIZONTAL SCROLL (2026-12-02) so every column is
+          reachable: the wrapper scrolls on X while overflow-y stays CLIP
+          (clip is not a scroll container, so the sticky thead still anchors
+          to the page and rides beneath the app header as before). */}
+      <div className="overflow-x-auto overflow-y-clip">
         <table className="w-full text-left text-xs border-collapse min-w-[1100px]">
           <thead className={`sticky ${stickyHeaderOffset} z-20`}>
             <tr className="bg-[var(--color-surface-container)] border-b border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] font-bold uppercase tracking-wider text-[11px]">
@@ -223,10 +236,10 @@ export function PartyStatementLedger({
                     ? (entry.status === 'cancelled'
                         ? null
                         : cashSettled
-                          ? { text: 'Settled in account', cls: `text-[9px] font-semibold mt-0.5 ${grey}` }
+                          ? { text: '', cls: `text-[9px] font-semibold mt-0.5 ${grey}` }
                           : creditBooked
-                            ? { text: 'Booked on credit', cls: `text-[9px] font-semibold italic mt-0.5 ${amountCls}` }
-                            : { text: 'Not booked or settled yet', cls: `text-[9px] font-semibold italic mt-0.5 ${grey}` })
+                            ? { text: '', cls: `text-[9px] font-semibold italic mt-0.5 ${amountCls}` }
+                            : { text: '', cls: `text-[9px] font-semibold italic mt-0.5 ${grey}` })
                     // Manual voucher rows: a still-open pending voucher is
                     // neither settled nor closed — the note applies.
                     : unsettledDuesOpen(entry)
@@ -283,60 +296,52 @@ export function PartyStatementLedger({
                         })()
                       ) : (
                         <div className="space-y-1">
-                          {stageLines.map((s, idx) => {
-                            const isCurrent = idx === stageLines.length - 1;
+                          {stageLines.map((s, idx) => {                            const isCurrent = idx === stageLines.length - 1;
                             const label = s.label.replace(/ \(legacy\)/, '');
                             const tonePill = stagePillTone(s.stageType);
                             if (isCurrent) {
-                              // The LATEST stage gets the filled highlight pill in
-                              // its category tone (blue / orange / green).
-                              // Sales Order pills show no number (user rule —
-                              // the Doc Id column already carries the RST).
-                              const showNumber = s.stageType !== 'sales_order' && !!s.number;
+                              // The LATEST stage badge is EXACTLY the sales
+                              // table's chip (2026-12-02): uppercase bold
+                              // label, stage-tone pill — no pulsing dot, no
+                              // number, no separator (the Doc Id column
+                              // already carries the document numbers).
                               return (
                                 <span
                                   key={`${s.stageType}-${s.number}-${idx}`}
                                   title={`Current stage — issued ${s.date}`}
-                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border whitespace-nowrap shadow-2xs ${tonePill} border-[var(--color-outline-variant)]/40`}
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider whitespace-nowrap ${tonePill}`}
                                 >
-                                  <span className="w-1.5 h-1.5 rounded-full bg-current shrink-0 animate-pulse"></span>
-                                  <span className="text-[10px] font-black tracking-wide truncate max-w-[110px]">
-                                    {label}
-                                  </span>
-                                  {showNumber && (
-                                    <>
-                                      <span className="opacity-60">·</span>
-                                      <span className="font-mono text-[10px] font-black truncate max-w-[62px]">
-                                        {s.number}
-                                      </span>
-                                    </>
-                                  )}
+                                  {label}
                                 </span>
                               );
                             }
-                            // Earlier stages: same category tone, softened.
-                            // Sales Order pills show no number either — the
-                            // Doc Id column carries the RST.
+                            // Earlier stages: same tone, softened — plain
+                            // label + bare number (no "·" separator).
                             return (
                               <span
                                 key={`${s.stageType}-${s.number}-${idx}`}
                                 title={`${s.label} — issued ${s.date}`}
-                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full whitespace-nowrap overflow-hidden opacity-55 ${tonePill}`}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-semibold uppercase tracking-wide whitespace-nowrap overflow-hidden opacity-55 ${tonePill}`}
                               >
-                                <span className="text-[9px] font-semibold tracking-wide truncate max-w-[104px]">
+                                <span className="truncate max-w-[104px]">
                                   {label}
                                 </span>
                                 {s.stageType !== 'sales_order' && !!s.number && (
-                                  <>
-                                    <span className="opacity-60">·</span>
-                                    <span className="font-mono text-[9px] font-semibold truncate max-w-[60px]">
-                                      {s.number}
-                                    </span>
-                                  </>
+                                  <span className="font-mono truncate max-w-[60px]">
+                                    {s.number}
+                                  </span>
                                 )}
                               </span>
                             );
                           })}
+                          {/* INVOICED BADGE (2026-12-02) — same "Invoiced ✓"
+                              chip the sales table shows for a sale folded
+                              into a consolidated invoice (locked member) */}
+                          {entry.sale?.isInvoiced && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)] border border-[var(--color-primary)]/20">
+                              Invoiced ✓
+                            </span>
+                          )}
                         </div>
                       )}
                     </td>

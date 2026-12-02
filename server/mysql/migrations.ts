@@ -1324,6 +1324,8 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           employee_id VARCHAR(64) NOT NULL,
           date VARCHAR(32) NOT NULL,
           status VARCHAR(32) NOT NULL,
+          -- SHIFT (2026-12-02): day | night — the record key is (employee, date, shift)
+          shift VARCHAR(8) NULL DEFAULT 'day',
           in_time VARCHAR(32),
           out_time VARCHAR(32),
           work_hours DECIMAL(5,2) DEFAULT 0.00,
