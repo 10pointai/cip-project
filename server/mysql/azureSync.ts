@@ -2681,12 +2681,29 @@ export async function liveSyncAttendance(att: EmployeeAttendance, isDelete = fal
     } else {
       await pool.query(
         // DONE-BY AUDIT (2026-11-21): actor ids ride the row (§2 — names at read).
-        `REPLACE INTO attendance (id, employee_id, date, status, in_time, out_time, work_hours, overtime_hours, notes, created_by_id, updated_by_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        // OVERWRITE, not sibling rows (2026-12-03): the old REPLACE INTO (a)
+        // dropped the shift column — resetting a saved row to the 'day' column
+        // default so the next save's (employee, date, shift) lookup MISSED and
+        // minted a duplicate — and (b) delete+reinserted by id, clobbering the
+        // parallel in-route upsert. Upsert on BOTH keys (id PK and
+        // uk_att_emp_date_shift) — whichever lands last MERGES, and the
+        // (employee, date, shift) re-save is always an in-place UPDATE.
+        `INSERT INTO attendance (id, employee_id, date, shift, status, in_time, out_time, work_hours, overtime_hours, notes, created_by_id, updated_by_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           shift=VALUES(shift),
+           status=VALUES(status),
+           in_time=VALUES(in_time), out_time=VALUES(out_time),
+           work_hours=VALUES(work_hours), overtime_hours=VALUES(overtime_hours),
+           notes=VALUES(notes),
+           created_by_id=COALESCE(created_by_id, VALUES(created_by_id)),
+           updated_by_id=COALESCE(VALUES(updated_by_id), updated_by_id),
+           updated_at=VALUES(updated_at)`,
         [
           att.id,
           att.employeeId,
           att.date,
+          att.shift || 'day',
           att.status,
           att.checkInTime || null,
           att.checkOutTime || null,

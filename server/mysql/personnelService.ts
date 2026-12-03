@@ -524,8 +524,11 @@ async function persistAttendanceRow(att: EmployeeAttendance, actorId?: string): 
   // which does not exist, so every attendance POST failed with MySQL on).
   // UPSERT per (employee_id, date, shift): update the existing row when there
   // is one so the day-shift and night-shift saves never overwrite each other.
+  // `shift = ''` matched too (rows written before the 2026-12-03 normalization
+  // sweep — a miss here would mint a sibling row the migration then has to
+  // collapse); legacy NULL rows are 'day'.
   const existing = await executeMysqlOne(
-    'SELECT id FROM attendance WHERE employee_id = ? AND date = ? AND (shift = ? OR shift IS NULL)',
+    'SELECT id FROM attendance WHERE employee_id = ? AND date = ? AND (shift = ? OR shift IS NULL OR shift = \'\')',
     [att.employeeId, att.date, shift]
   );
 

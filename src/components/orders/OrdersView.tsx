@@ -315,8 +315,10 @@ export function OrdersView({
     return map;
   }, [isFormOpen, editingOrder]);
 
-  /** Seed a run config for an item: the item's recipe + default sourcing
-   *  locations (first assigned per material ingredient). */
+  /** Seed a run config for an item: the item's recipe. SALES (2026-12-03):
+   *  NO location is pre-selected anywhere — each ingredient's sourcing
+   *  location is a deliberate pick and save blocks until chosen. The
+   *  purchase form keeps its legacy first-assigned auto-fill. */
   const defaultRunConfig = (itemId: string, date: string): DirectRunConfig | undefined => {
     const mix = activeMixByItem.get(itemId);
     if (!mix) return undefined;
@@ -324,6 +326,10 @@ export function OrdersView({
     for (const ing of mix.ingredients || []) {
       const ingItem = items.find((it) => it.id === ing.itemId);
       if (!ingItem || ingItem.type === 'service') continue; // services carry no stock
+      if (formType === 'sales') {
+        sources[ing.itemId] = '';
+        continue;
+      }
       const rawLocs = ingItem.locations && ingItem.locations.length > 0
         ? ingItem.locations.map((l) => l.locationName?.trim() || '')
         : (ingItem.stockLocation || '').split(',').map((s) => s.trim());
@@ -994,25 +1000,28 @@ export function OrdersView({
             ? selectedProduct.salePrice
             : selectedProduct.purchasePrice || selectedProduct.salePrice || 0
         );
-        const rawLocs = selectedProduct.locations && selectedProduct.locations.length > 0
-          ? selectedProduct.locations
-          : selectedProduct.stockLocation
-            ? selectedProduct.stockLocation.split(',').map((s) => ({ locationName: s.trim() }))
-            : [];
-        const seenLocNames = new Set<string>();
-        const prodLocs = rawLocs.filter((l) => {
-          const name = l.locationName?.trim();
-          if (!name || seenLocNames.has(name.toLowerCase())) return false;
-          seenLocNames.add(name.toLowerCase());
-          return true;
-        });
-        if (prodLocs.length > 0) {
-          updated[index].location = prodLocs[0].locationName;
-        } else if (availableLocations.length > 0) {
-          updated[index].location = availableLocations[0].name;
-        } else {
-          updated[index].location = '';
-        }
+        // LOCATION IS A DELIBERATE PICK (2026-12-03, sales): no default
+        // location is pre-selected — the cell prompts and the save refuses
+        // to book a stock-moving line without one (SALES paths only; the
+        // purchase form keeps its legacy auto-fill).
+        updated[index].location =
+          formType === 'purchase'
+            ? (() => {
+                const rawLocs = selectedProduct.locations && selectedProduct.locations.length > 0
+                  ? selectedProduct.locations
+                  : selectedProduct.stockLocation
+                    ? selectedProduct.stockLocation.split(',').map((s) => ({ locationName: s.trim() }))
+                    : [];
+                const seenLocNames = new Set<string>();
+                const prodLocs = rawLocs.filter((l) => {
+                  const name = l.locationName?.trim();
+                  if (!name || seenLocNames.has(name.toLowerCase())) return false;
+                  seenLocNames.add(name.toLowerCase());
+                  return true;
+                });
+                return prodLocs[0]?.locationName ?? availableLocations[0]?.name ?? '';
+              })()
+            : '';
         // Auto-reflect the GST slab configured on this inventory item
         updated[index].gstRate = String(selectedProduct.taxRateGst ?? 0);
       } else {
@@ -1117,10 +1126,33 @@ export function OrdersView({
         const ingItem = items.find((it) => it.id === ing.itemId);
         if (!ingItem || ingItem.type === 'service') continue;
         const ingLocs = itemLocationChoices(ingItem);
-        if (ingLocs.length > 0 && !row.production?.sources?.[ing.itemId]) {
-          setFormError(`Pick the sourcing location for ${ingItem.name} on the "${lineItem?.name}" production run.`);
+        // Ingredient sourcing is a stock decision — demanded with the same
+        // stage rule as the dispatch location (SALES: quotation touches no
+        // stock, so its sources stay optional until the SO stage issues).
+        if (formStage !== 'quotation'
+          && !row.production?.sources?.[ing.itemId]?.trim()
+          && ingLocs.length > 0) {
+          setFormError(`Please select a source location for ${ingItem.name} on the "${lineItem?.name}" production run.`);
           return;
         }
+      }
+    }
+
+    // LOCATION IS COMPULSORY (2026-12-03, sales SO stages): nothing is
+    // pre-selected anymore, so the user must choose where every stock-moving
+    // line deducts from. Quotation documents dispatch nothing — location
+    // there stays optional (the picks happen when the SO stage issues).
+    // Produce-direct lines post no outward dispatch; asset lines ship
+    // register units — both are exempt.
+    if (formType === 'sales' && formStage !== 'quotation') {
+      const missingLocRow = validRows.find((row) => {
+        const item = items.find((i) => i.id === row.itemId);
+        return item?.type !== 'asset' && !row.produceDirect && !row.location?.trim();
+      });
+      if (missingLocRow) {
+        const nm = items.find((i) => i.id === missingLocRow.itemId)?.name || 'an item';
+        setFormError(`Please select a location for "${nm}" — no location is pre-filled; choose the stock location this line dispatches from.`);
+        return;
       }
     }
 
@@ -1190,7 +1222,12 @@ export function OrdersView({
         : product.stockLocation
           ? product.stockLocation.split(',').map((s) => ({ locationName: s.trim() }))
           : [];
-      const assignedLoc = row.location?.trim() || prodLocs[0]?.locationName || undefined;
+      // LOCATION IS A DELIBERATE PICK (2026-12-03, sales): only an explicit
+      // selection rides the payload — the old first-location fallback is
+      // gone (validation refuses unset locations on stock-moving stages,
+      // so an undefined here can't reach the server for sales). Purchase
+      // keeps its legacy auto-fill fallback.
+      const assignedLoc = row.location?.trim() || (formType === 'purchase' ? prodLocs[0]?.locationName : undefined) || undefined;
       // PRODUCE & SELL DIRECTLY: the run config rides the payload once — the
       // server records it on the run (recipe, locked qty, sourcing locations)
       const runMix = row.produceDirect ? activeMixByItem.get(row.itemId) : undefined;
@@ -2399,14 +2436,23 @@ export function OrdersView({
                                 (() => {
                                   const stockLabel = (stock: number | undefined) =>
                                     `${formType === 'sales' ? 'Avail' : 'Stock'}: ${stock ?? 0} ${selectedProd.unit}`;
-                                  const selectedLocName = row.location || prodLocations[0].locationName;
-                                  const selectedLoc = prodLocations.find((l) => l.locationName === selectedLocName) || prodLocations[0];
+                                  // LOCATION IS A DELIBERATE PICK (2026-12-03, sales):
+                                  // an unset selection stays unset — the closed state
+                                  // prompts instead of silently falling back to the
+                                  // first bucket (purchase keeps its auto-fill look).
+                                  const selectedLocName = row.location?.trim()
+                                    || (formType === 'purchase' ? prodLocations[0].locationName : '');
+                                  const selectedLoc = prodLocations.find(
+                                    (l) => l.locationName === selectedLocName
+                                  );
                                   return (
                                     <SearchableSelect
                                       value={selectedLocName}
                                       onChange={(v) => handleFormItemChange(idx, 'location', v)}
                                       placeholder="Type location name..."
-                                      closedDisplay={`${selectedLoc.locationName} (${stockLabel(selectedLoc.currentStock)})`}
+                                      closedDisplay={selectedLoc
+                                        ? `${selectedLoc.locationName} (${stockLabel(selectedLoc.currentStock)})`
+                                        : 'Please select a location'}
                                       options={prodLocations.map((loc) => ({
                                         value: loc.locationName,
                                         label: loc.locationName,
@@ -2546,6 +2592,10 @@ export function OrdersView({
                                                   value={row.production?.sources?.[ing.itemId] || ''}
                                                   onChange={(v) => setRowIngredientSource(idx, ing.itemId, v)}
                                                   placeholder="Source location..."
+                                                  closedDisplay={
+                                                    formType === 'sales'
+                                                      ? ((row.production?.sources?.[ing.itemId] || '').trim() || 'Please select a location')
+                                                      : (row.production?.sources?.[ing.itemId] || '').trim() || undefined}
                                                   inputClass="text-[9px] font-semibold"
                                                   options={ingLocs.map((locName) => ({ value: locName, label: locName }))}
                                                 />

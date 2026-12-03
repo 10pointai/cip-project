@@ -1365,6 +1365,52 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         console.warn('[MySQL Migration] attendance employee_name notice:', attNameErr.message);
       }
 
+      // ATTENDANCE OVERWRITE (2026-12-03): re-taking a day's attendance must
+      // UPDATE the saved record — never insert a sibling row. The record key
+      // is (employee_id, date, shift); enforce it physically so every save
+      // path (route upsert AND fire-and-forget liveSync) lands as an UPDATE:
+      //  1. old deployments' tables may still lack the shift column — add it
+      //     (every pre-shift record is a day record),
+      //  2. normalize empty/NULL shifts to 'day' (pre-shift legacy rows),
+      //  3. collapse legacy duplicates — the latest write wins (ties break by id),
+      //  4. UNIQUE uk_att_emp_date_shift makes a re-save an in-place UPDATE.
+      try {
+        const [attShiftCols]: any = await conn.query('SHOW COLUMNS FROM attendance');
+        const attShiftNames = (attShiftCols || []).map((c: any) => c.Field);
+        if (!attShiftNames.includes('shift')) {
+          await conn.query("ALTER TABLE attendance ADD COLUMN shift VARCHAR(8) NULL DEFAULT 'day'");
+          console.log('[MySQL Migration] attendance.shift column added (day|night key dimension).');
+        }
+
+        await conn.query("UPDATE attendance SET shift = 'day' WHERE shift IS NULL OR shift = ''");
+
+        // Latest write wins per (employee_id, date, shift): activity time is
+        // a string sort (ISO stamps), falling back through created_at to id
+        // so exactly ONE row of each group survives even on timestamp ties.
+        await conn.query(`
+          DELETE a FROM attendance a
+          JOIN attendance b
+            ON a.employee_id = b.employee_id
+           AND a.date = b.date
+           AND a.shift = b.shift
+           AND ( COALESCE(NULLIF(a.updated_at,''), a.created_at, a.id) < COALESCE(NULLIF(b.updated_at,''), b.created_at, b.id)
+              OR ( COALESCE(NULLIF(a.updated_at,''), a.created_at, a.id) = COALESCE(NULLIF(b.updated_at,''), b.created_at, b.id)
+                   AND a.id < b.id ) )
+        `);
+
+        const [attUkIdx]: any = await conn.query(
+          "SHOW INDEX FROM attendance WHERE Key_name = 'uk_att_emp_date_shift'"
+        );
+        if (!attUkIdx || attUkIdx.length === 0) {
+          await conn.query(
+            'ALTER TABLE attendance ADD UNIQUE KEY uk_att_emp_date_shift (employee_id, date, shift)'
+          );
+          console.log('[MySQL Migration] attendance unique key (employee_id, date, shift) added — re-saves now overwrite.');
+        }
+      } catch (attUkErr: any) {
+        console.warn('[MySQL Migration] attendance overwrite-key notice:', attUkErr.message);
+      }
+
       await conn.query(`
         CREATE TABLE IF NOT EXISTS leaves (
           id VARCHAR(64) PRIMARY KEY,

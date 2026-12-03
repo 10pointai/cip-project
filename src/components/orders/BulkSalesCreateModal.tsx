@@ -243,7 +243,10 @@ export function BulkSalesCreateModal({
     return map;
   }, [batchMixes]);
 
-  /** Seed a run config for an item: recipe + default sourcing locations. */
+  /** Seed a run config for an item: the recipe (its run rows render beneath
+   *  the line) — but NO location is pre-selected anywhere (2026-12-03): each
+   *  ingredient's sourcing location is a deliberate pick, so every source sits
+   *  empty and the save-blocks until the user chooses one. */
   const defaultRunConfig = (itemId: string, date: string): BulkRunConfig | undefined => {
     const mix = activeMixByItem.get(itemId);
     if (!mix) return undefined;
@@ -251,10 +254,7 @@ export function BulkSalesCreateModal({
     for (const ing of mix.ingredients || []) {
       const ingItem = items.find((it) => it.id === ing.itemId);
       if (!ingItem || ingItem.type === 'service') continue;
-      const rawLocs = ingItem.locations && ingItem.locations.length > 0
-        ? ingItem.locations.map((l) => l.locationName?.trim() || '')
-        : (ingItem.stockLocation || '').split(',').map((s) => s.trim());
-      sources[ing.itemId] = rawLocs.filter(Boolean)[0] || '';
+      sources[ing.itemId] = '';
     }
     return { date, supervisorName: '', temperature: '', notes: '', sources };
   };
@@ -427,9 +427,10 @@ export function BulkSalesCreateModal({
         patch.rate = String(prod.salePrice ?? 0);
         patch.gstRate = String(prod.taxRateGst ?? 0);
       }
-      // Dispatch location defaults to the item's first assigned bucket (the
-      // same rule as the single-create form) — selectable per line.
-      patch.locationName = itemLocationsWithStock(prod)[0]?.locationName;
+      // LOCATION IS A DELIBERATE PICK (2026-12-03): no default dispatch
+      // location is pre-selected — the cell shows "Please select a location"
+      // and the save refuses money-stage lines without one (produce-direct &
+      // asset lines post no yard dispatch, so they don't need one).
       // Produce-direct DEFAULTS ON when the item has its own recipe (user
       // directive 2026-11-19, matching the sale order form); a recipe-less
       // item drops the toggle (the server refuses recipe-less produce lines
@@ -682,10 +683,32 @@ export function BulkSalesCreateModal({
         for (const ing of mix.ingredients || []) {
           const ingItem = items.find((it) => it.id === ing.itemId);
           if (!ingItem || ingItem.type === 'service') continue;
-          if (itemLocationChoices(ingItem).length > 0 && !line.production?.sources?.[ing.itemId]) {
-            setError(`Document ${i + 1} (${num}): Pick the sourcing location for ${ingItem.name} on the "${lineItem?.name}" production run.`);
+          // Ingredient sourcing is a stock decision too — demanded with the
+          // same stage rule as the dispatch location (quotation touches no
+          // stock, its sources stay optional until the SO stage issues).
+          if (doc.stage !== 'quotation'
+            && !line.production?.sources?.[ing.itemId]?.trim()
+            && itemLocationChoices(ingItem).length > 0) {
+            setError(`Document ${i + 1} (${num}): Please select a source location for ${ingItem.name} on the "${lineItem?.name}" production run.`);
             return;
           }
+        }
+      }
+      // LOCATION IS COMPULSORY (2026-12-03, SO stages): no default is applied
+      // anywhere, so the user must pick where every stock-shipped line
+      // deducts from. Quotation documents dispatch nothing — a location
+      // there stays optional (the picks happen when the SO stage is issued).
+      // Produce-direct lines post no outward dispatch; asset lines ship
+      // register units — both are exempt.
+      if (doc.stage !== 'quotation') {
+        const missingLocLine = validLines.find((l) => {
+          const prod = items.find((it) => it.id === l.itemId);
+          return prod?.type !== 'asset' && !l.produceDirect && !l.locationName?.trim();
+        });
+        if (missingLocLine) {
+          const nm = items.find((it) => it.id === missingLocLine.itemId)?.name || 'an item';
+          setError(`Document ${i + 1} (${num}): Please select a location for "${nm}" — no location is pre-filled, choose the stock location this line dispatches from.`);
+          return;
         }
       }
       if (!doc.date) {
@@ -753,13 +776,6 @@ export function BulkSalesCreateModal({
       const itemsList = doc.items
         .filter((l) => l.itemId && Number(l.quantity) > 0 && Number(l.rate) > 0)
         .map((line) => {
-          const product = items.find((it) => it.id === line.itemId)!;
-          const prodLocs =
-            product.locations && product.locations.length > 0
-              ? product.locations
-              : product.stockLocation
-                ? product.stockLocation.split(',').map((s) => ({ locationName: s.trim() }))
-                : [];
           // PRODUCE & SELL DIRECTLY: the run config rides the payload once —
           // the server records it on the sale-bound run (recipe auto-resolved
           // by item, qty locked, sourcing locations)
@@ -770,10 +786,11 @@ export function BulkSalesCreateModal({
             quantity: Number(line.quantity),
             rate: Number(line.rate),
             gstRate: Number(line.gstRate) || 0,
-            // Dispatch location: the picked line location wins; an unset one
-            // falls back to the item's first assigned bucket (the server
-            // resolves it to the FK id and deducts THAT location's stock)
-            locationName: (line.locationName?.trim() || prodLocs[0]?.locationName) || undefined,
+            // LOCATION IS A DELIBERATE PICK (2026-12-03): only an explicit
+            // selection rides the payload — the old first-assigned-bucket
+            // fallback is gone (validation above refuses unset locations,
+            // so an undefined here can't reach the server on a money stage).
+            locationName: line.locationName?.trim() || undefined,
             produceDirect: runMix ? true : undefined,
             production: runMix
               ? {
@@ -1192,16 +1209,24 @@ export function BulkSalesCreateModal({
                               if (locs.length === 0) {
                                 return <SearchableSelect value="" onChange={() => {}} disabledText="No location added" />;
                               }
-                              const chosenName = line.locationName || locs[0].locationName;
-                              const chosenLoc = locs.find((l) => l.locationName === chosenName) || locs[0];
-                              const insufficient = Number(line.quantity) > Number(chosenLoc.currentStock || 0);
+                              // LOCATION IS A DELIBERATE PICK (2026-12-03): an
+                              // unset selection stays unset — the closed state
+                              // prompts instead of silently falling back to
+                              // the first bucket.
+                              const chosenName = line.locationName?.trim() || '';
+                              const chosenLoc = locs.find(
+                                (l) => l.locationName.toLowerCase() === chosenName.toLowerCase()
+                              );
+                              const insufficient = Boolean(chosenLoc) && Number(line.quantity) > Number(chosenLoc!.currentStock || 0);
                               return (
                                 <>
                                   <SearchableSelect
                                     value={chosenName}
                                     onChange={(v) => patchLine(doc.id, line.id, { locationName: v })}
                                     placeholder="Type location name..."
-                                    closedDisplay={`${chosenLoc.locationName} · Avail: ${chosenLoc.currentStock ?? 0} ${lineProd.unit}`}
+                                    closedDisplay={chosenLoc
+                                      ? `${chosenLoc.locationName} · Avail: ${chosenLoc.currentStock ?? 0} ${lineProd.unit}`
+                                      : 'Please select a location'}
                                     options={locs.map((loc) => ({
                                       value: loc.locationName,
                                       label: loc.locationName,
@@ -1210,7 +1235,7 @@ export function BulkSalesCreateModal({
                                   />
                                   {insufficient && (
                                     <p className="text-[10px] text-[var(--color-error)] font-bold mt-0.5">
-                                      ⚠️ Stock at {chosenLoc.locationName} ({chosenLoc.currentStock} {lineProd.unit}) is less than order qty
+                                      ⚠️ Stock at {chosenLoc!.locationName} ({chosenLoc!.currentStock} {lineProd.unit}) is less than order qty
                                     </p>
                                   )}
                                 </>
@@ -1531,6 +1556,7 @@ export function BulkSalesCreateModal({
                                               value={line.production?.sources?.[ing.itemId] || ''}
                                               onChange={(v) => setLineIngredientSource(doc, line, ing.itemId, v)}
                                               placeholder="Source location..."
+                                              closedDisplay={(line.production?.sources?.[ing.itemId] || '').trim() || 'Please select a location'}
                                               inputClass="text-[9px] font-semibold"
                                               options={ingLocs.map((locName) => ({ value: locName, label: locName }))}
                                             />
