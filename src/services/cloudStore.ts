@@ -8,6 +8,7 @@ import {
   ItemLocation,
   ItemSubLocation,
   ItemIssue,
+  ItemScrapEntry,
   BatchMix,
   InventoryUnit,
   InventoryUnitEvent,
@@ -43,7 +44,7 @@ import { api } from './api';
 /** The 25 store collections, as addressable fetch targets. */
 export type CollectionName =
   | 'parties' | 'transactions' | 'settings' | 'items' | 'categories' | 'units'
-  | 'locations' | 'subLocations' | 'issues' | 'productionBatches' | 'batchMixes' | 'inventoryUnits' | 'orders' | 'sales' | 'saleInvoices' | 'purchases'
+  | 'locations' | 'subLocations' | 'issues' | 'scraps' | 'productionBatches' | 'batchMixes' | 'inventoryUnits' | 'orders' | 'sales' | 'saleInvoices' | 'purchases'
   | 'vehicles' | 'drivers' | 'tripSlips' | 'employees' | 'attendance'
   | 'leaves' | 'employeePayments' | 'employeeLedgerTransactions' | 'accounts'
   | 'transfers' | 'adjustments'
@@ -120,8 +121,9 @@ const FEATURE_COLLECTIONS: Record<string, CollectionName[]> = {
   // and accounts ride along — recording a bank-linked payout needs them.
   employees: ['employees', 'leaves', 'employeePayments', 'employeeLedgerTransactions', 'accounts'],
   evidence: ['evidenceFolders', 'evidenceFiles', 'parties'],
-  // ISSUE tab (2026-12-16): the register + what the New Issue rows pick from
-  issue: ['issues', 'items', 'locations', 'subLocations'],
+  // ISSUE tab (2026-12-16): the register + what the New Issue rows pick from.
+  // 'scraps' (2026-12-17) is the virtual scrap location's register tab.
+  issue: ['issues', 'scraps', 'items', 'locations', 'subLocations'],
 };
 
 // Collection → REST fetch. Both evidence members of one GET /documents/evidence
@@ -135,6 +137,7 @@ const COLLECTION_FETCHERS: Partial<Record<CollectionName, () => Promise<{ succes
   locations: () => api.getLocations(),
   subLocations: () => api.getSubLocations(),
   issues: () => api.getIssues(),
+  scraps: () => api.getScraps(),
   productionBatches: () => api.getBatches(),
   batchMixes: () => api.getBatchMixes(),
   inventoryUnits: () => api.getInventoryUnits(),
@@ -210,6 +213,7 @@ class CloudStore {
   private locations: ItemLocation[] = [];
   private subLocations: ItemSubLocation[] = [];
   private issues: ItemIssue[] = [];
+  private scraps: ItemScrapEntry[] = [];
   private productionBatches: ProductionBatchRun[] = [];
   private batchMixes: BatchMix[] = [];
   private inventoryUnits: InventoryUnit[] = [];
@@ -409,6 +413,7 @@ class CloudStore {
       if (loaded.locations) this.locations = loaded.locations as ItemLocation[];
       if (loaded.subLocations) this.subLocations = loaded.subLocations as ItemSubLocation[];
       if (loaded.issues) this.issues = loaded.issues as ItemIssue[];
+      if (loaded.scraps) this.scraps = loaded.scraps as ItemScrapEntry[];
       if (loaded.productionBatches) this.productionBatches = loaded.productionBatches as ProductionBatchRun[];
       if (loaded.batchMixes) this.batchMixes = loaded.batchMixes as BatchMix[];
       if (loaded.inventoryUnits) this.inventoryUnits = loaded.inventoryUnits as InventoryUnit[];
@@ -536,6 +541,8 @@ class CloudStore {
   public getLocations(): ItemLocation[] { return [...this.locations]; }
   public getSubLocations(): ItemSubLocation[] { return [...this.subLocations]; }
   public getIssues(): ItemIssue[] { return [...this.issues]; }
+  /** The virtual scrap location's register (2026-12-17). */
+  public getScraps(): ItemScrapEntry[] { return [...this.scraps]; }
   public getProductionBatches(): ProductionBatchRun[] { return [...this.productionBatches]; }
   public getBatchMixes(): BatchMix[] { return [...this.batchMixes]; }
   /** @deprecated legacy `orders` rows (retired table) — read-only */
@@ -1084,6 +1091,30 @@ class CloudStore {
     return saved;
   }
 
+  /** SCRAP (2026-12-17): move issued stock to the virtual scrap location —
+   *  books-only; the issue's outstanding drops and the scrap register grows. */
+  public async scrapIssue(id: string, data: { quantity: number; date: string; notes?: string }): Promise<ItemIssue> {
+    const res = await api.scrapIssue(id, data);
+    const saved = res?.data;
+    if (!saved?.id) throw new Error('Scrap could not be recorded.');
+    this.issues = this.issues.map((i) => (i.id === id ? { ...i, ...saved } : i));
+    this.notify();
+    this.loadCollections(['issues', 'scraps']);
+    return saved;
+  }
+
+  /** MARK AS SOLD (2026-12-17): sell off a scrap entry's remaining qty
+   *  (partial allowed) — the entry's remaining scrap zeroes accordingly. */
+  public async sellScrap(id: string, data: { quantity: number; date: string; notes?: string }): Promise<ItemScrapEntry> {
+    const res = await api.markScrapSold(id, data);
+    const saved = res?.data;
+    if (!saved?.id) throw new Error('The sale of the scrap could not be recorded.');
+    this.scraps = this.scraps.map((s) => (s.id === id ? { ...s, ...saved } : s));
+    this.notify();
+    this.loadCollections(['scraps']);
+    return saved;
+  }
+
   // Sub-locations (2026-12-16) — add/edit only. Unlike most writes these
   // AWAIT the server: its validation (duplicate name/code under the parent)
   // must reach the form as an error instead of leaving a phantom row.
@@ -1314,8 +1345,11 @@ class CloudStore {
       // transfer FK so the badge shows instantly; the server response replaces
       // the row with the authoritative state (internal party + GRN id) anyway
       soldToLocationId: payload.soldToLocationId || undefined,
+      // CREATE CANCELLED RST (2026-12-17): the optimistic row is born cancelled
+      // (a plain registration) — the server response re-affirms it
+      isCancelledRst: Boolean((payload as any).isCancelledRst) || undefined,
       date: payload.date || now.split('T')[0],
-      status: 'pending',
+      status: (payload as any).isCancelledRst ? 'cancelled' : 'pending',
       notes: payload.notes,
       vehicleId: payload.vehicleId,
       siteAddress: payload.siteAddress,
@@ -2622,30 +2656,37 @@ class CloudStore {
   /**
    * Driver → vehicle assignment from the employee's profile. Optimistically
    * mirrors the server's rule in the vehicle cache (claim the chosen vehicle
-   * / release the freed one — the FK lives on the vehicle row), then the
-   * server call re-fetches the authoritative vehicle set.
+   * on the picked shift — day sets currentDriverId, night sets nightDriverId
+   * (2026-12-17, two drivers per vehicle; a night claim never evicts the day
+   * driver and NO other holding is touched — one driver may hold day on one
+   * vehicle, night on another, and both shifts on the same/different
+   * vehicles) / release the freed one — the FK lives on the vehicle row),
+   * then the server call re-fetches the authoritative vehicle set.
    */
   public assignEmployeeVehicle(
     empId: string,
-    opts: { vehicleId?: string; releaseVehicleId?: string }
+    opts: { vehicleId?: string; releaseVehicleId?: string; shift?: 'day' | 'night' }
   ): void {
+    const shift = opts.shift === 'night' ? 'night' : 'day';
+    const slotOf = (v: Vehicle) => (shift === 'day' ? v.currentDriverId : v.nightDriverId);
+    const setSlot = (v: Vehicle, empIdOrUndefined: string | undefined) =>
+      (shift === 'day'
+        ? { ...v, currentDriverId: empIdOrUndefined }
+        : { ...v, nightDriverId: empIdOrUndefined });
+    // The slot a vehicle holds the driver on (release matches whichever slot)
+    const holdSlotOf = (v: Vehicle) =>
+      v.currentDriverId === empId ? 'day' : v.nightDriverId === empId ? 'night' : undefined;
     let next = this.vehicles.map((v) => {
-      if (opts.vehicleId && v.id === opts.vehicleId && v.currentDriverId !== empId) {
-        return { ...v, currentDriverId: empId };
+      if (opts.vehicleId && v.id === opts.vehicleId && slotOf(v) !== empId) {
+        return setSlot(v, empId);
       }
-      // Release: the freed vehicle only leaves the driver's list server-side
-      // (claim releases the driver's OTHER vehicles implicitly)
-      if (!opts.vehicleId && opts.releaseVehicleId && v.id === opts.releaseVehicleId && v.currentDriverId === empId) {
-        return { ...v, currentDriverId: undefined };
+      // Release: free that vehicle's slot the driver holds
+      if (!opts.vehicleId && opts.releaseVehicleId && v.id === opts.releaseVehicleId &&
+          holdSlotOf(v) !== undefined) {
+        return holdSlotOf(v) === 'night' ? { ...v, nightDriverId: undefined } : { ...v, currentDriverId: undefined };
       }
       return v;
     });
-    if (opts.vehicleId) {
-      // Claiming releases the driver's other vehicles too
-      next = next.map((v) =>
-        v.currentDriverId === empId && v.id !== opts.vehicleId ? { ...v, currentDriverId: undefined } : v
-      );
-    }
     this.vehicles = next;
     this.notify();
     api

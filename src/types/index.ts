@@ -308,10 +308,14 @@ export interface ItemIssue extends DoneByAudit {
   returnedQuantity?: number;
   /** Σ consumptions (2026-12-17) — used-up qty that cannot be returned */
   consumedQuantity?: number;
+  /** Σ scraps (2026-12-17) — qty moved to the virtual scrap location */
+  scrapQuantity?: number;
   outstandingQuantity?: number;
   status?: 'issued' | 'partly_returned' | 'returned' | 'consumed';
   returns?: ItemIssueReturn[];
   consumptions?: ItemIssueConsumption[];
+  /** Σ-linked SCRAP entries (2026-12-17) — the partial scraps of this issue */
+  scraps?: ItemScrapEntry[];
 }
 
 /** One RETURN of issued stock back into the issue's location (2026-12-16). */
@@ -338,6 +342,37 @@ export interface ItemIssueConsumption extends DoneByAudit {
   date: string;
   notes?: string;
   createdAt: string;
+}
+
+/** One SCRAP entry (2026-12-17): issued stock moved to the VIRTUAL SCRAP
+ *  location (damaged / unusable). Books-only — no stock movement; the qty
+ *  leaves the issue's outstanding balance forever. The register tab lists
+ *  every entry; "mark as sold" sells off the remaining scrap qty (partial
+ *  allowed) — the item does NOT re-enter any stock; sold is sold. */
+export interface ItemScrapEntry extends DoneByAudit {
+  id: string;
+  scrapNumber: string; // SCR-YYYY-NNNN (server-minted)
+  issueId: string; // FK item_issues
+  quantity: number; // qty in the scrap location (locked at scrap time)
+  scrapDate: string; // YYYY-MM-DD
+  notes?: string;
+  /** Σ mark-as-sold (partial sells accumulate); remaining = quantity − soldQuantity */
+  soldQuantity?: number;
+  soldDate?: string; // date of the latest mark-as-sold (statutory snapshot)
+  soldNotes?: string;
+  /** FK users — the actor who last marked a sell (server-stamped) */
+  soldById?: string;
+  // Hydrated read-time view fields (§2 — never persisted)
+  itemName?: string;
+  itemCode?: string;
+  unit?: string;
+  locationName?: string;
+  subLocationName?: string;
+  issueNumber?: string;
+  remainingQuantity?: number;
+  status?: 'in_scrap' | 'partly_sold' | 'sold';
+  createdAt: string;
+  updatedAt?: string;
 }
 
 export interface StockMovementLog {
@@ -954,11 +989,20 @@ export interface Vehicle {
   capacityTonnes: number;
   ownership: VehicleOwnership;
   status: VehicleStatus;
+  /** DAY-SHIFT DRIVER (2026-12-17, TWO DRIVERS PER VEHICLE): the vehicle's
+   *  day driver — kept as currentDriverId for backward compatibility (every
+   *  legacy hydrate / trip-slip flow reads it). FK employees (role driver). */
   currentDriverId?: string;
+  /** NIGHT-SHIFT DRIVER (2026-12-17): the vehicle's second driver — night
+   *  shifts. FK employees; assigned from the vehicle form or the driver's
+   *  employee profile (shift picker). */
+  nightDriverId?: string;
   /** Hydrated read-time only — JOINed from the employees master by
    * currentDriverId (NEVER persisted on the vehicle row; renames in
    * Employees propagate automatically). */
   currentDriverName?: string;
+  /** Hydrated read-time view of the night driver (JOIN employees) */
+  nightDriverName?: string;
   insuranceExpiry?: string;
   /** Monthly insurance premium paid for this vehicle (₹/mo) */
   insuranceMonthlyAmount?: number;
@@ -1461,6 +1505,12 @@ export interface Sale {
   // number and its CURRENT assigned driver resolve at read — renames propagate.
   vehicleNo?: string;
   driverName?: string;
+  /** DISPATCH DRIVER (2026-12-17): the sale's explicitly chosen driver — ONE
+   *  of the vehicle's assigned drivers (day/night); optional. '' = explicitly
+   *  no driver (bulk modal's blank Select Driver — the trip slip carries none);
+   *  undefined = legacy derive: the dispatch trip uses the vehicle's DAY driver
+   *  exactly as before (single-create form keeps that). FK employees. */
+  driverId?: string;
   /** Fleet cost (transportation) — ₹ rate per TONNE per KM priced PER SALE
    *  (never per vehicle); transportCharges = weightTonnes × distanceKm × rate.
    *  Renders as its own row on the document with its own GST slab. */
@@ -1499,6 +1549,11 @@ export interface Sale {
   soldToLocationId?: string;
   /** Hydrated read-time view (JOIN item_locations) — never persisted. */
   soldToLocationName?: string;
+  /** CREATE CANCELLED RST (2026-12-17): a plain RST registration booked WITH
+   *  NO party, items, vehicle, ledger voucher or stock movement — recorded
+   *  directly at status 'cancelled' from the Bulk Sales modal's toggle.
+   *  FROZEN forever: no edit, no stage, no delete, no invoice membership. */
+  isCancelledRst?: boolean;
   /** FK purchase_orders — the AUTO-GENERATED internal GRN of this transfer
    *  (books the payable leg against the internal location party). */
   internalPurchaseId?: string;

@@ -727,6 +727,20 @@ decisions:
     consumed. BOOKS-ONLY record — the location's stock already left at issue
     time, so no ledger row posts and no stock changes. Partial consumes
     allowed; returns and consumption share the same outstanding pool.
+  - SCRAP (2026-12-17, user decision): the ⋮ menu's third action moves
+    outstanding issued qty to the VIRTUAL SCRAP LOCATION (damaged / unusable)
+    via item_scrap_entries (SCR-YYYY-NNNN). BOOKS-ONLY like consumption — no
+    stock movement; it cannot be returned or consumed afterwards: outstanding
+    = issued − returned − consumed − scrapped. The Scrap TAB lists every
+    entry (Scrapped / Sold / In Scrap / status chip) and each row's own ⋮
+    menu carries the single MARK AS SOLD action: a modal sells off part (or
+    all) of the entry's remaining qty — sold values accumulate on the row
+    (sold_quantity/sold_date/sold_notes/sold_by_id), the remaining scrap
+    zeroes as it sells, fully-sold entries stay visible with a 'Sold' chip.
+    Sold scrap never re-enters any stock. The issues register itself shows a
+    SCRAPPED column and its expandable row lists the issue's partial scrap
+    entries (Scrap No. / date / qty / sold progress / notes) alongside the
+    returns and consumption records.
   - Each issue shows Issued / Consumed / Returned / Outstanding and a
     derived status: issued → partly_returned → returned | consumed
     (fully-consumed issues get the 'Consumed' chip; computed by
@@ -752,26 +766,124 @@ decisions:
           item_issue_consumptions (2026-12-17): id, consumption_number
           (UNIQUE), issue_id (indexed), quantity, date, notes,
           created_by_id, created_at
+          item_scrap_entries (2026-12-17): id, scrap_number (UNIQUE),
+          issue_id (indexed), quantity, scrap_date, notes, sold_quantity,
+          sold_date, sold_notes, sold_by_id, created_by_id, updated_by_id,
+          created_at, updated_at
           (all CREATE TABLE IF NOT EXISTS; hydrated in loadAllFromMysql;
           written by liveSyncIssue / liveSyncIssueReturn /
-          liveSyncIssueConsumption; ledger rows go to stock_movements as
-          usual — consumptions post NONE; excluded from the /api/sync
-          snapshot)
+          liveSyncIssueConsumption / liveSyncScrapEntry; ledger rows go to
+          stock_movements as usual — consumptions and scraps post NONE;
+          excluded from the /api/sync snapshot)
   API     /api/issues — GET (scoped by location; each issue carries its
-          returns + consumptions + returned/consumed/outstanding/status),
-          POST {rows:[...]},
+          returns + consumptions + returned/consumed/scrap/outstanding/
+          status), POST {rows:[...]},
           PUT /:id (sub-location/date/notes; UI-no-longer-called),
           POST /:id/returns {quantity, date, notes?},
-          POST /:id/consume {quantity, date, notes?} (2026-12-17);
-          business-rule errors → 400
-  CLIENT  'issues' collection (Issue tab). Issue / return / consume writes
-          AWAIT the server, then refresh (items too when stock changed —
-          consume is books-only, issues only).
-          UI: src/components/issues/IssuesView.tsx (register with expandable
-          returns + consumption records, New Issue rows, ⋮ actions menu per
-          row → Return to Inventory / Mark Consumed; Return + Mark Consumed
-          modals; Consumption column). Item ledger
+          POST /:id/consume {quantity, date, notes?} (2026-12-17),
+          POST /:id/scrap {quantity, date, notes?} (2026-12-17),
+          GET /scrap (the scrap register, location-scoped),
+          POST /scrap/:id/sold {quantity, date, notes?} (2026-12-17;
+          business-rule errors → 400)
+  CLIENT  'issues' + 'scraps' collections (Issue tab). Issue / return /
+          consume / scrap / mark-sold writes AWAIT the server, then refresh
+          (items too when stock changed — consume/scrap/sold are books-only).
+          UI: src/components/issues/IssuesView.tsx (two tabs: the issues
+          register with expandable returns + consumption records, New Issue
+          rows, ⋮ actions menu per row → Return to Inventory / Mark Consumed
+          / Scrap Item; the SCRAP tab with the scrap entries, Mark-as-Sold
+          ⋮ menu, Sold + In Scrap chips; Return / Mark Consumed / Scrap /
+          Mark-as-Sold modals; Consumption column). Item ledger
           labels: ItemDetailPage MOVEMENT_CHIPS / MOVEMENT_LABELS.
+
+--------------------------------------------------------------------------------
+12. CREATE CANCELLED RST (2026-12-17, sales × bulk modal)
+--------------------------------------------------------------------------------
+
+The Bulk Sales Create modal (Orders → Sales → Bulk Create) carries a
+batch-level "Create Cancelled RST" toggle, DISABLED by default. With the
+toggle ON, every row collapses to only THREE inputs — Type (a FIXED read-only
+"Sales Order" chip), the RST number (prefilled with the batch's RST serial,
+editable; cleared = the server mints the next) and the date — and the batch
+records ONE PLAIN CANCELLED RST per row:
+
+  THE ENTRY (user decisions, clarified before build)
+    - a plain RST registration: NO party, NO item rows, NO vehicle, NO
+      ledger voucher, NO stock movement, NO trip slip — nothing half-posts.
+    - recorded born-cancelled: status 'cancelled' from creation
+      (computeSalesStatus preserves it), so it drops out of the ₹ stats
+      automatically while STAYING VISIBLE in the sales register with its own
+      red "Cancelled RST" stage badge (replaces the green Sales Order chip).
+    - RST numbering/uniqueness is unchanged (the serial loop skips used
+      numbers; a typed number is collision-checked against the books).
+  FROZEN FOREVER (user decision): no edit, no stage issuance, no delete, no
+    invoice membership — the row's ⋮ actions menu collapses into a locked
+    notice ("Cancelled RST — plain registration, frozen"). Enforced
+    server-side (updateSale / addSaleStage / deleteSale refuse it, 400) and
+    the consolidated-invoice validator rejects it as a cancelled member.
+    UI edit actions never appear (isSaleLocked folds it in).
+
+  MYSQL   sales_orders += is_cancelled_rst BOOLEAN DEFAULT FALSE (CREATE
+          TABLE + idempotent ALTER in migrations.ts; written by liveSyncSale,
+          hydrated in loadAllFromMysql)
+  API     POST /api/sales accepts isCancelledRst: true — the item/party/vehicle
+          validations are skipped and the forced money-stage rule (2026-10-28)
+          is bypassed for this marker only
+  CLIENT  BulkSalesCreateModal: batch toggle (switch, OFF each open; toggling
+          resets the rows), the simplified grid (paste-import disabled), the
+          payload { isCancelledRst: true, saleNumber?, date, items: [],
+          stage: sales-order } — cloudStore's optimistic row is born
+          'cancelled'; OrderDisplay/orderDisplay.ts carry isCancelledRst.
+
+--------------------------------------------------------------------------------
+13. TWO DRIVERS PER VEHICLE (2026-12-17, fleet × employees × sales)
+--------------------------------------------------------------------------------
+
+User decisions (clarified before build): currentDriverId STAYS the vehicle's
+DAY driver (legacy reads untouched) and a NEW night_driver_id FK is added;
+the employee-side assignment gets a shift picker; the bulk sales modal gets
+an optional Select Driver column — blank means the trip carries NO driver
+(never the day fallback); single-create form and purchases are untouched
+(legacy derive = the vehicle's day driver).
+
+  DATA    vehicles.assigned_driver_id = DAY driver (as before) +
+          vehicles.night_driver_id VARCHAR(64) FK employees (CREATE TABLE +
+          idempotent ALTER in migrations.ts; liveSyncVehicle + load JOINs
+          e2 for nightDriverName — §2, never stored).
+          sales_orders.driver_id VARCHAR(64) FK employees = the sale's
+          EXPLICIT dispatch driver ('' = explicitly none for the trip;
+          NULL/undefined = legacy derive from the vehicle's day driver).
+  SERVER  hydrateSale.driverName: explicit > ''=none > vehicle day driver.
+          syncSaleTripSlip.driverId mirrors the same three cases. A vehicle
+          swap on edit resets an explicit choice (falls back to legacy
+          derive) unless the edit carries a new one.
+          assignEmployeeVehicle(id, { vehicleId, shift?: 'day'|'night' }):
+          claims the picked SHIFT's slot — a night claim never evicts the
+          vehicle's day driver, and NO other holding is touched (2026-12-17
+          revision, NO EXCLUSIVITY: one driver may hold day on one vehicle,
+          night on another, and both shifts on the same or different
+          vehicles — the "one held vehicle per driver" auto-release of claim
+          was removed the same day); release frees whatever slot the driver
+          holds on that vehicle.
+          deleteEmployee releases BOTH slots. updateVehicle strips the
+          nightDriverName display copy like currentDriverName.
+  FLEET   LogisticsView vehicle form: "Day Shift Driver" (relabeled) + the
+          new "Night Shift Driver" searchable picker — NO exclusivity (every
+          driver stays selectable in both pickers; a driver may hold both
+          slots of a vehicle or slots across vehicles); VehicleDetailPage
+          shows Day/Night Shift Driver cells.
+  EMPLOYEES EmployeeDetailView: shift segmented control (Day/Night, default
+          Day) above the vehicle picker; the assign claim + occupied-slot
+          confirm + release are shift-aware; held-vehicle chips carry
+          Day/Night shift badges.
+  SALES   BulkSalesCreateModal: Select Driver column right of Vehicle — a
+          picker listing ONLY the attached vehicle's two drivers (day +
+          night, hydrated names); optional (— on outsourced/no-vehicle rows;
+          'no driver mapped' when a truck has neither); blank = no driver
+          rides the payload ('' explicit-none). Vehicle change resets the
+          pick. Validation: the vehicle must carry at least ONE shift driver
+          (day OR night); an explicitly chosen driver must be one of the
+          vehicle's own two.
 
 ================================================================================
 END OF DOCUMENTATION — keep this file updated as modules are completed.

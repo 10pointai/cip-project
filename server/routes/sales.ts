@@ -70,10 +70,14 @@ salesRouter.post('/', requirePermission('manage_sales'), async (req: Authenticat
     // the server resolves the destination's internal location party itself from
     // the soldToLocationId FK (the client never picks the hidden party).
     const isLocationTransfer = Boolean(data.soldToLocationId);
-    if (!Array.isArray(data.items) || data.items.length === 0) {
+    // CREATE CANCELLED RST (2026-12-17): a plain registration — NO party, items
+    // or vehicle; the server forces the stage to the sales order and records it
+    // born-cancelled (frozen: no edit/stage/delete afterwards).
+    const isCancelledRst = Boolean(data.isCancelledRst);
+    if (!isCancelledRst && (!Array.isArray(data.items) || data.items.length === 0)) {
       return res.status(400).json({ success: false, error: 'items are required' });
     }
-    if (!isLocationTransfer && !data.partyId) {
+    if (!isCancelledRst && !isLocationTransfer && !data.partyId) {
       return res.status(400).json({ success: false, error: 'partyId is required' });
     }
     // A DIRECT invoice (2026-10-28, client wish) is allowed: a sale created
@@ -86,7 +90,7 @@ salesRouter.post('/', requirePermission('manage_sales'), async (req: Authenticat
     // hidden there; the vehicle attaches when it advances to a sales order).
     const firstStageType = data.stage?.stageType || 'sales_order';
     const isQuotationOnly = firstStageType === 'quotation';
-    if (!isQuotationOnly && !data.vehicleId && !data.vehicleNo) {
+    if (!isCancelledRst && !isQuotationOnly && !data.vehicleId && !data.vehicleNo) {
       // Client directive: every dispatched sale carries a fleet vehicle
       // (vehicleId FK) or an OUTSOURCED one (typed vehicleNo)
       return res.status(400).json({ success: false, error: 'Attach a fleet vehicle or enter an outsourced vehicle number' });

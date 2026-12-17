@@ -17,6 +17,7 @@ import {
   ItemIssue,
   ItemIssueReturn,
   ItemIssueConsumption,
+  ItemScrapEntry,
   ItemLocationStock,
   ProductionBatchRun,
   BatchMix,
@@ -123,6 +124,7 @@ import {
   liveSyncIssue,
   liveSyncIssueReturn,
   liveSyncIssueConsumption,
+  liveSyncScrapEntry,
   liveSyncAccount,
   liveSyncTransfer,
   liveSyncAdjustment,
@@ -192,6 +194,8 @@ export interface DatabaseSchema {
   issueReturns?: ItemIssueReturn[];
   /** Consumed issued stock (2026-12-17) — used up, never returned */
   issueConsumptions?: ItemIssueConsumption[];
+  /** The virtual scrap location's register (2026-12-17) — books-only */
+  itemScraps?: ItemScrapEntry[];
   stockAdjustments: ItemStockAdjustment[];
   productionBatches: ProductionBatchRun[];
   /** Batch mixes (recipes) — production feature (2026-11-12) */
@@ -288,6 +292,7 @@ class ServerLocalDatabase {
       issues: [],
       issueReturns: [],
       issueConsumptions: [],
+      itemScraps: [],
       stockAdjustments: [],
       stockMovements: [],
       productionBatches: JSON.parse(JSON.stringify(SEED_BATCHES)),
@@ -503,7 +508,7 @@ class ServerLocalDatabase {
     // SUB-LOCATIONS stay out of the snapshot (2026-12-16 user rule: they are
     // fetched only by the Manage Locations screen via /api/sub-locations).
     // ISSUES likewise ride their own endpoint (/api/issues).
-    const { subLocations: _subLocations, issues: _issues, issueReturns: _issueReturns, issueConsumptions: _issueConsumptions, ...snapshotBase } = this.data;
+    const { subLocations: _subLocations, issues: _issues, issueReturns: _issueReturns, issueConsumptions: _issueConsumptions, itemScraps: _itemScraps, ...snapshotBase } = this.data;
     const snapshot = {
       ...snapshotBase,
       items: this.data.items.map((i) => this.hydrateItemWithMovements(i)),
@@ -1780,19 +1785,27 @@ class ServerLocalDatabase {
     return (this.data.issueConsumptions || []).filter((c) => c.issueId === issueId);
   }
 
+  private scrapsOfIssue(issueId: string): ItemScrapEntry[] {
+    return (this.data.itemScraps || []).filter((s) => s.issueId === issueId);
+  }
+
   private hydrateIssue(issue: ItemIssue): ItemIssue {
     const item = this.findItemRaw(issue.itemId);
     const sub = (this.data.subLocations || []).find((s) => s.id === issue.subLocationId);
     const unitId = item?.unitId;
     const returns = this.returnsOfIssue(issue.id);
     const consumptions = this.consumptionsOfIssue(issue.id);
+    const scraps = this.scrapsOfIssue(issue.id);
     const returnedQuantity = Math.round(returns.reduce((sum, r) => sum + (Number(r.quantity) || 0), 0) * 1000) / 1000;
     // MARK CONSUMED (2026-12-17): used-up qty leaves the outstanding forever —
     // outstanding = issued − returned − consumed (consumed can never return).
     const consumedQuantity = Math.round(consumptions.reduce((sum, c) => sum + (Number(c.quantity) || 0), 0) * 1000) / 1000;
-    const outstandingQuantity = Math.round(((Number(issue.quantity) || 0) - returnedQuantity - consumedQuantity) * 1000) / 1000;
+    // SCRAP (2026-12-17): scrapped qty sits in the VIRTUAL scrap location —
+    // it also leaves the outstanding forever (like consumed, never returned).
+    const scrapQuantity = Math.round(scraps.reduce((sum, s) => sum + (Number(s.quantity) || 0), 0) * 1000) / 1000;
+    const outstandingQuantity = Math.round(((Number(issue.quantity) || 0) - returnedQuantity - consumedQuantity - scrapQuantity) * 1000) / 1000;
     const status: ItemIssue['status'] =
-      returnedQuantity <= 0 && consumedQuantity <= 0
+      returnedQuantity <= 0 && consumedQuantity <= 0 && scrapQuantity <= 0
         ? 'issued'
         : outstandingQuantity <= 1e-9
           ? consumedQuantity > 0 ? 'consumed' : 'returned'
@@ -1807,10 +1820,12 @@ class ServerLocalDatabase {
       subLocationCode: sub?.code,
       returnedQuantity,
       consumedQuantity,
+      scrapQuantity,
       outstandingQuantity,
       status,
       returns: returns.map((r) => ({ ...r })),
       consumptions: consumptions.map((c) => ({ ...c })),
+      scraps: scraps.map((s) => this.hydrateScrap(s)),
     };
   }
 
@@ -2039,6 +2054,105 @@ class ServerLocalDatabase {
     liveSyncIssueConsumption(con);
     liveSyncIssue(issue);
     return this.hydrateIssue(issue);
+  }
+
+  /** SCRAP (2026-12-17): move part of an issue's outstanding qty to the
+   *  VIRTUAL scrap location (damaged / unusable stock). BOOKS-ONLY: the
+   *  location's stock already left at issue time (the 'issue_out' row), so no
+   *  ledger row posts and no inventory changes — the scrap entry is the
+   *  record, and its qty leaves the outstanding balance forever (never
+   *  returned, never consumed; it waits in the Scrap tab to be sold off).
+   *  One entry per scrap action (SCR-YYYY-NNNN); returns/consumes/scrap share
+   *  the same outstanding pool. */
+  public scrapIssue(id: string, data: { quantity?: any; date?: string; notes?: string }, actorId?: string): ItemIssue | null {
+    const issue = (this.data.issues || []).find((i) => i.id === id);
+    if (!issue) return null;
+    const hydrated = this.hydrateIssue(issue);
+    const outstanding = hydrated.outstandingQuantity || 0;
+    const quantity = Number(data.quantity);
+    if (!Number.isFinite(quantity) || quantity <= 0) throw new Error('Scrap quantity must be more than zero.');
+    if (quantity > outstanding + 1e-9) {
+      throw new Error(`Only ${Math.max(0, outstanding).toLocaleString('en-IN')} ${hydrated.unit || ''} of issue ${issue.issueNumber} is still out — cannot scrap ${quantity.toLocaleString('en-IN')}.`);
+    }
+    if (!data.date) throw new Error('Scrap date is required.');
+    const item = this.findItemRaw(issue.itemId);
+    if (!item) throw new Error('The issued item no longer exists — the scrap cannot be recorded.');
+    const sub = (this.data.subLocations || []).find((s) => s.id === issue.subLocationId);
+    const scr: ItemScrapEntry = {
+      id: `scr-${this.nextLedgerMs()}-${Math.random().toString(36).slice(2, 6)}`,
+      scrapNumber: this.nextSeriesNumber('SCR', (this.data.itemScraps || []).map((s) => s.scrapNumber)),
+      issueId: issue.id,
+      quantity,
+      scrapDate: data.date,
+      notes: data.notes ? String(data.notes).trim() || undefined : undefined,
+      soldQuantity: 0,
+      createdAt: new Date().toISOString(),
+      createdById: actorId,
+    };
+    (this.data.itemScraps = this.data.itemScraps || []).unshift(scr);
+    issue.updatedAt = scr.createdAt;
+    if (actorId) issue.updatedById = actorId;
+    this.logAudit('CREATE', 'ISSUE_SCRAP', scr.id, `Scrapped ${quantity} ${hydrated.unit || ''} of ${item.name} from ${sub?.name || 'sub-location'} into the scrap location (${scr.scrapNumber} against ${issue.issueNumber})`);
+    this.save();
+    liveSyncScrapEntry(scr);
+    liveSyncIssue(issue);
+    return this.hydrateIssue(issue);
+  }
+
+  /** MARK AS SOLD (2026-12-17): sell off a scrap entry's remaining qty
+   *  (partial allowed) — the entry's remaining scrap qty zeroes as the
+   *  quantities sell. BOOKS-ONLY like scrapping itself (nothing re-enters
+   *  any stock; the item ledger is untouched). */
+  public scrapSold(id: string, data: { quantity?: any; date?: string; notes?: string }, actorId?: string): ItemScrapEntry | null {
+    const scr = (this.data.itemScraps || []).find((s) => s.id === id);
+    if (!scr) return null;
+    const hydrated = this.hydrateScrap(scr);
+    const remaining = hydrated.remainingQuantity || 0;
+    const quantity = Number(data.quantity);
+    if (!Number.isFinite(quantity) || quantity <= 0) throw new Error('Sold quantity must be more than zero.');
+    if (quantity > remaining + 1e-9) {
+      throw new Error(`Only ${Math.max(0, remaining).toLocaleString('en-IN')} ${hydrated.unit || ''} of scrap ${scr.scrapNumber} is still in scrap — cannot mark ${quantity.toLocaleString('en-IN')} sold.`);
+    }
+    if (!data.date) throw new Error('Sold date is required.');
+    const issue = (this.data.issues || []).find((i) => i.id === scr.issueId);
+    const item = issue ? this.findItemRaw(issue.itemId) : undefined;
+    scr.soldQuantity = Math.round(((Number(scr.soldQuantity) || 0) + quantity) * 1000) / 1000;
+    scr.soldDate = data.date;
+    scr.soldNotes = data.notes ? String(data.notes).trim() || undefined : undefined;
+    scr.soldById = actorId;
+    scr.updatedAt = new Date().toISOString();
+    if (actorId) scr.updatedById = actorId;
+    this.logAudit('UPDATE', 'ISSUE_SCRAP', scr.id, `Marked ${quantity} ${hydrated.unit || ''} of ${item?.name || 'issued item'} SOLD from scrap ${scr.scrapNumber} (${scr.soldQuantity}/${scr.quantity} sold) — left the scrap location`);
+    this.save();
+    liveSyncScrapEntry(scr);
+    return this.hydrateScrap(scr);
+  }
+
+  private hydrateScrap(scr: ItemScrapEntry): ItemScrapEntry {
+    const issue = (this.data.issues || []).find((i) => i.id === scr.issueId);
+    const item = issue ? this.findItemRaw(issue.itemId) : undefined;
+    const sub = issue ? (this.data.subLocations || []).find((s) => s.id === issue.subLocationId) : undefined;
+    const locationId = issue?.locationId;
+    const soldQuantity = Math.round((Number(scr.soldQuantity) || 0) * 1000) / 1000;
+    const remainingQuantity = Math.round(((Number(scr.quantity) || 0) - soldQuantity) * 1000) / 1000;
+    const status: ItemScrapEntry['status'] =
+      remainingQuantity <= 1e-9 ? 'sold' : soldQuantity > 0 ? 'partly_sold' : 'in_scrap';
+    return {
+      ...scr,
+      issueNumber: issue?.issueNumber,
+      itemName: item?.name,
+      itemCode: item?.code,
+      unit: item?.unitId ? this.data.units.find((u) => u.id === item.unitId)?.code || item?.unit : item?.unit,
+      locationName: locationId ? this.data.locations.find((l) => l.id === locationId)?.name : undefined,
+      subLocationName: sub?.name,
+      soldQuantity,
+      remainingQuantity,
+      status,
+    };
+  }
+
+  public getScraps(): ItemScrapEntry[] {
+    return (this.data.itemScraps || []).map((s) => this.hydrateScrap(s));
   }
 
   public createSubLocation(data: Partial<ItemSubLocation>, actorId?: string): ItemSubLocation {
@@ -3066,8 +3180,17 @@ class ServerLocalDatabase {
       vehicleNo: sale.vehicleId
         ? this.data.vehicles.find((v) => v.id === sale.vehicleId)?.vehicleNo || sale.vehicleNo
         : sale.vehicleNo,
+      // DISPATCH DRIVER (2026-12-17, TWO DRIVERS PER VEHICLE): the sale's
+      // explicitly chosen driver wins (one of the vehicle's day/night
+      // drivers); '' = explicitly none (bulk modal blank); undefined = the
+      // legacy derive — the vehicle's DAY driver (currentDriverId), exactly
+      // as before (single-create form keeps that behavior).
       driverName: sale.vehicleId
         ? (() => {
+            if ((sale as any).driverId) {
+              return this.data.employees.find((e) => e.id === (sale as any).driverId)?.name || undefined;
+            }
+            if ((sale as any).driverId === '') return undefined; // explicitly no driver
             const veh = this.data.vehicles.find((v) => v.id === sale.vehicleId);
             return veh?.currentDriverId
               ? this.data.employees.find((e) => e.id === veh.currentDriverId)?.name || undefined
@@ -3942,7 +4065,19 @@ class ServerLocalDatabase {
       stageNumber: data.saleNumber,
       date: data.date,
     };
-    const firstStageType = stageInput.stageType || 'sales_order';
+    let firstStageType: SalesStage = stageInput.stageType || 'sales_order';
+
+    // ---------- CREATE CANCELLED RST (2026-12-17) ----------
+    // A plain RST registration: the bulk modal's toggle records it at the
+    // Sales Order stage with NO party, NO item rows, NO vehicle, NO ledger
+    // voucher and NO stock movement — the entry is born status 'cancelled'
+    // and is FROZEN (updateSale / addSaleStage / deleteSale refuse it).
+    const isCancelledRst = Boolean((data as any).isCancelledRst);
+    if (isCancelledRst) {
+      // Type is FIXED to Sales Order — anything else on the payload is ignored.
+      firstStageType = 'sales_order';
+      stageInput.stageType = 'sales_order';
+    }
 
     // ---------- SALE TO A LOCATION (2026-12-15, internal transfer) ----------
     // A sale booked to a stock location moves the goods BETWEEN two of the
@@ -3950,7 +4085,7 @@ class ServerLocalDatabase {
     // location is the customer via its internal location party, the transfer
     // is ALWAYS on credit, and this method auto-issues the location's GRN
     // (purchase + goods_receipt) right after the sale books.
-    const soldToLocationId = (data as any).soldToLocationId ? String((data as any).soldToLocationId) : undefined;
+    const soldToLocationId = ((data as any).soldToLocationId && !isCancelledRst) ? String((data as any).soldToLocationId) : undefined;
     let partyId = data.partyId;
     if (soldToLocationId) {
       if (firstStageType !== 'sales_order') {
@@ -3966,6 +4101,10 @@ class ServerLocalDatabase {
       }
       const internalParty = this.findOrCreateInternalPartyForLocation(soldToLocationId, actorId);
       partyId = internalParty.id;
+    }
+    // A cancelled RST is bound to NO party — a plain registration record.
+    if (isCancelledRst) {
+      partyId = undefined;
     }
     let masterNumber = data.saleNumber || stageInput.stageNumber || '';
     // RST minting: a sales_order master without a number gets the next
@@ -3983,8 +4122,9 @@ class ServerLocalDatabase {
 
     // The FIRST stage owns the item rows it is saved with (quotation /
     // sales_order / invoice — a new sale may start at any of the three).
+    // A cancelled RST carries NO item rows at all (plain registration).
     const firstStageId = `sos-${saleId}-${Math.random().toString(36).slice(2, 8)}`;
-    const items = this.normalizeSaleItemLines(saleId, data.items || [], firstStageId);
+    const items = isCancelledRst ? [] : this.normalizeSaleItemLines(saleId, data.items || [], firstStageId);
     // ---------- SALE TO A LOCATION — line guards (BEFORE any stock moves) ----------
     // A transfer needs two distinct buckets, and every line must leave a
     // SOURCE bucket. A validation throw here must abort a sale untouched —
@@ -4028,6 +4168,13 @@ class ServerLocalDatabase {
       // Dispatch attachment (FK authority — vehicleNo/driverName are legacy
       // string snapshots hydrated at read; see hydrateSale)
       vehicleId: data.vehicleId || undefined,
+      // DISPATCH DRIVER (2026-12-17): the explicitly chosen driver (one of the
+      // vehicle's day/night drivers). '' rides through as explicit-none only
+      // when a vehicle is attached (the bulk modal's blank Select Driver);
+      // undefined = legacy derive (the vehicle's day driver).
+      ...((data as any).driverId !== undefined
+        ? { driverId: data.vehicleId ? String((data as any).driverId) : undefined }
+        : {}),
       siteAddress: data.siteAddress || undefined,
       distanceKm: data.distanceKm !== undefined && data.distanceKm !== null && Number(data.distanceKm) > 0
         ? Number(data.distanceKm)
@@ -4046,6 +4193,8 @@ class ServerLocalDatabase {
       // SALE TO A LOCATION (internal transfer) — the FK that distinguishes the
       // transfer (undefined on every normal party sale)
       soldToLocationId,
+      // CREATE CANCELLED RST (2026-12-17): the frozen plain-registration marker
+      ...(isCancelledRst ? { isCancelledRst: true } : {}),
       inventoryApplied: false,
       cashApplied: false,
       items,
@@ -4059,7 +4208,8 @@ class ServerLocalDatabase {
     // the direct invoice both deduct stockyard inventory and post the credit
     // journal immediately (receivable rides the party ledger; receipt is
     // recorded later against the party). Quotations touch nothing.
-    if (firstStage.stageType === 'sales_invoice' || firstStageType === 'sales_order') {
+    // A CANCELLED RST (2026-12-17) skips ALL of it — no stock, no ledger.
+    if (!isCancelledRst && (firstStage.stageType === 'sales_invoice' || firstStageType === 'sales_order')) {
       // PRODUCE-&-SELL-DIRECTLY lines record their runs FIRST: a failed run
       // (no recipe / insufficient raw stock) aborts the whole sale so nothing
       // half-posts (client rule: the toggle promises produce + sell).
@@ -4099,6 +4249,10 @@ class ServerLocalDatabase {
       sale.internalPurchaseId = mintedIds[0]; // first GRN (compat FK; cascades scan by sourceSaleId)
       sale.updatedAt = new Date().toISOString();
     }
+    // A cancelled RST is BORN cancelled (computeSalesStatus preserves the flag)
+    if (isCancelledRst) {
+      sale.status = 'cancelled';
+    }
     sale.status = this.computeSalesStatus(sale);
     // DONE-BY AUDIT (2026-11-21): the session user who registered the sale
     sale.createdById = actorId || (data as any).createdById;
@@ -4106,7 +4260,9 @@ class ServerLocalDatabase {
 
     this.data.sales.unshift(sale);
     delete (sale as any).documentIds; // never persisted — linked below
-    this.logAudit('CREATE', 'SALE', saleId, `Registered sale ${sale.saleNumber} (stage ${firstStage.stageType})`);
+    this.logAudit('CREATE', 'SALE', saleId, isCancelledRst
+      ? `Recorded cancelled RST ${sale.saleNumber} (plain registration — no ledger, no stock)`
+      : `Registered sale ${sale.saleNumber} (stage ${firstStage.stageType})`);
     this.save();
     this.syncSaleToMysql(sale);
     // Auto-derive the dispatch trip slip (sale ⇢ trip_slips via saleId; a
@@ -4211,6 +4367,11 @@ class ServerLocalDatabase {
     const stagesArr = existing.stages || [];
     const latestStage = stagesArr.length > 0 ? stagesArr[stagesArr.length - 1] : undefined;
 
+    // CREATE CANCELLED RST (2026-12-17): a cancelled RST entry is FROZEN —
+    // a plain registration with no ledger behind it; nothing on it is editable.
+    if ((existing as any).isCancelledRst) {
+      throw new Error(`Sale ${existing.saleNumber} is a cancelled RST entry — it is frozen and cannot be edited.`);
+    }
     // INVOICE LOCK: once the sales_invoice stage is issued the sale is
     // immutable — no master edits, no item edits, no cancellation.
     if (latestStage?.stageType === 'sales_invoice') {
@@ -4251,7 +4412,17 @@ class ServerLocalDatabase {
     existing.notes = updates.notes ?? existing.notes;
     // Dispatch attachment: the vehicle FK is the authority — number/driver
     // snapshot strings hydrate from the fleet master at read (hydrateSale).
+    const prevVehicleId = existing.vehicleId;
     existing.vehicleId = updates.vehicleId !== undefined ? (updates.vehicleId || undefined) : existing.vehicleId;
+    // DISPATCH DRIVER (2026-12-17): the explicit driver choice (one of the
+    // vehicle's day/night drivers — '' = explicitly none). A vehicle swap
+    // without a new choice resets it (the driver belonged to the old truck
+    // and legacy rows fall back to the new truck's day driver).
+    if ((updates as any).driverId !== undefined) {
+      (existing as any).driverId = existing.vehicleId ? String((updates as any).driverId) : undefined;
+    } else if (prevVehicleId !== undefined && existing.vehicleId !== prevVehicleId) {
+      (existing as any).driverId = undefined;
+    }
     existing.siteAddress = updates.siteAddress !== undefined ? (updates.siteAddress || undefined) : existing.siteAddress;
     existing.distanceKm = updates.distanceKm !== undefined
       ? (Number(updates.distanceKm) > 0 ? Number(updates.distanceKm) : undefined)
@@ -4422,6 +4593,11 @@ class ServerLocalDatabase {
   public addSaleStage(id: string, stageInput: SalesOrderStageInput, actorId?: string): Sale | null {
     const sale = (this.data.sales || []).find((s) => s.id === id);
     if (!sale) return null;
+    // CREATE CANCELLED RST (2026-12-17): frozen — no stage documents can ever
+    // be issued onto a plain registration.
+    if ((sale as any).isCancelledRst) {
+      throw new Error(`Sale ${sale.saleNumber} is a cancelled RST entry — it is frozen and cannot issue stage documents.`);
+    }
     const stagesArr = sale.stages || [];
     const latest = stagesArr.length > 0 ? stagesArr[stagesArr.length - 1] : undefined;
     const currentType = latest?.stageType || 'quotation';
@@ -4475,6 +4651,13 @@ class ServerLocalDatabase {
       if (si.vehicleId) {
         sale.vehicleId = si.vehicleId;
         sale.vehicleNo = undefined;
+        // DISPATCH DRIVER (2026-12-17): the issue dialog may carry the chosen
+        // driver (one of the new truck's day/night drivers, or '' for none)
+        if (si.driverId !== undefined) {
+          (sale as any).driverId = si.vehicleId ? String(si.driverId) : undefined;
+        } else {
+          (sale as any).driverId = undefined; // new truck — legacy derive
+        }
       } else {
         const plate = String(si.vehicleNo || '').trim().toUpperCase();
         if (plate) {
@@ -4586,6 +4769,10 @@ class ServerLocalDatabase {
     }
     if ((this.data.sales[index] as any).isInvoiced) {
       throw new Error(`Sale ${this.data.sales[index].saleNumber} is locked (included in a consolidated invoice) and cannot be deleted.`);
+    }
+    // CREATE CANCELLED RST (2026-12-17): frozen forever — no delete (user rule).
+    if ((this.data.sales[index] as any).isCancelledRst) {
+      throw new Error(`Sale ${this.data.sales[index].saleNumber} is a cancelled RST entry — it is frozen and cannot be deleted.`);
     }
     const sale = this.data.sales[index];
     if (sale.inventoryApplied) {
@@ -6278,13 +6465,15 @@ class ServerLocalDatabase {
 
   // --- LOGISTICS: FLEET, DRIVERS, TRIP SLIPS, TYRES ---
   public getVehicles(): Vehicle[] {
-    // FK-only storage (Golden Rule §2): the driver display name resolves from
-    // the employees master at READ time, so any employee rename propagates to
-    // every vehicle display without touching vehicle rows. The MySQL path
-    // hydrates identically via LEFT JOIN employees.
+    // FK-only storage (Golden Rule §2): the driver display names (DAY =
+    // currentDriverId, NIGHT = nightDriverId — 2026-12-17, two drivers per
+    // vehicle) resolve from the employees master at READ time, so any
+    // employee rename propagates to every vehicle display without touching
+    // vehicle rows. The MySQL path hydrates identically via LEFT JOINs.
     return this.data.vehicles.map((v) => ({
       ...v,
       currentDriverName: this.data.employees.find((e) => e.id === v.currentDriverId)?.name || undefined,
+      nightDriverName: this.data.employees.find((e) => e.id === v.nightDriverId)?.name || undefined,
     }));
   }
 
@@ -6314,6 +6503,7 @@ class ServerLocalDatabase {
     // name is likewise never persisted (FK-only, JOINed at read time).
     delete (updates as any).documentIds;
     delete (updates as any).currentDriverName;
+    delete (updates as any).nightDriverName;
     // DONE-BY AUDIT (2026-11-21): the booking user never changes on an edit
     delete (updates as any).createdById;
     delete (updates as any).updatedById;
@@ -6925,7 +7115,14 @@ class ServerLocalDatabase {
     const vehicle = sale.vehicleId
       ? this.data.vehicles.find((v) => v.id === sale.vehicleId)
       : undefined;
-    const driverId = vehicle?.currentDriverId || '';
+    // DISPATCH DRIVER (2026-12-17, TWO DRIVERS PER VEHICLE): the sale's
+    // explicitly chosen driver (one of the vehicle's day/night slots) wins;
+    // '' = explicitly none (bulk modal blank — the slip carries no driver);
+    // undefined = legacy derive — the vehicle's DAY driver (currentDriverId),
+    // exactly as before (single-create form and older rows keep that).
+    const driverId = (sale as any).driverId !== undefined
+      ? String((sale as any).driverId)
+      : vehicle?.currentDriverId || '';
     const party = this.data.parties.find((p) => p.id === sale.partyId);
     const lines = sale.items || [];
     // FK-only storage (Golden Rule §2): no persisted display copies — the
@@ -7085,45 +7282,60 @@ class ServerLocalDatabase {
   }
 
   /**
-   * Driver ↔ vehicle assignment (the driver-side write surface). The FK
-   * lives on the vehicle row (currentDriverId) — NEVER an assigned-vehicle
-   * copy on the employee. `vehicleId` CLAIMS that vehicle for the driver
-   * (reassigning it from a previous driver — fleet = one active driver per
-   * vehicle) and releases every other vehicle the driver held;
-   * `releaseVehicleId` frees ONE vehicle the driver holds.
+   * Driver ↔ vehicle assignment (the driver-side write surface). The FKs
+   * live on the vehicle rows (currentDriverId = day, nightDriverId = night)
+   * — NEVER an assigned-vehicle copy on the employee. `vehicleId` + `shift`
+   * CLAIM that vehicle's shift slot for the driver (a night claim never
+   * evicts the vehicle's day driver, and NO other slot is touched — one
+   * driver may hold day on one vehicle, night on another, and both shifts
+   * on the same or different vehicles — 2026-12-17, no exclusivity);
+   * `releaseVehicleId` frees ONE vehicle's slot the driver holds.
    */
   public assignEmployeeVehicle(
     empId: string,
-    opts: { vehicleId?: string; releaseVehicleId?: string }
+    opts: { vehicleId?: string; releaseVehicleId?: string; shift?: 'day' | 'night' }
   ): Vehicle[] {
     const emp = this.data.employees.find((e) => e.id === empId);
     if (!emp) throw new Error(`Employee ${empId} not found.`);
     if (opts.vehicleId && !this.data.vehicles.some((v) => v.id === opts.vehicleId)) {
       throw new Error(`Vehicle ${opts.vehicleId} not found.`);
     }
+    const shift: 'day' | 'night' = opts.shift === 'night' ? 'night' : 'day';
+    const setSlot = (v: Vehicle, empIdOrUndefined: string | undefined): Vehicle => (
+      shift === 'day'
+        ? { ...v, currentDriverId: empIdOrUndefined }
+        : { ...v, nightDriverId: empIdOrUndefined }
+    );
+    const holdsOnAnyShift = (v: Vehicle): boolean =>
+      v.currentDriverId === empId || v.nightDriverId === empId;
     const touched: Vehicle[] = [];
     const release = (idx: number) => {
-      this.data.vehicles[idx] = { ...this.data.vehicles[idx], currentDriverId: undefined };
+      const v = this.data.vehicles[idx];
+      // Release the slot the driver holds on THIS vehicle (day if day-held,
+      // night if night-held; day wins on the legacy single-driver edge)
+      const heldNight = v.currentDriverId !== empId && v.nightDriverId === empId;
+      this.data.vehicles[idx] = heldNight
+        ? { ...v, nightDriverId: undefined }
+        : { ...v, currentDriverId: undefined };
       liveSyncVehicle(this.data.vehicles[idx]);
       touched.push(this.data.vehicles[idx]);
     };
     if (opts.releaseVehicleId) {
       const idx = this.data.vehicles.findIndex(
-        (v) => v.id === opts.releaseVehicleId && v.currentDriverId === empId
+        (v) => v.id === opts.releaseVehicleId && holdsOnAnyShift(v)
       );
       if (idx !== -1) release(idx);
-    } else {
-      // Release the driver's other vehicles, then claim the chosen one
-      this.data.vehicles.forEach((v, i) => {
-        if (v.currentDriverId === empId && v.id !== opts.vehicleId) release(i);
-      });
-      if (opts.vehicleId) {
-        const idx = this.data.vehicles.findIndex((v) => v.id === opts.vehicleId);
-        if (this.data.vehicles[idx].currentDriverId !== empId) {
-          this.data.vehicles[idx] = { ...this.data.vehicles[idx], currentDriverId: empId };
-          liveSyncVehicle(this.data.vehicles[idx]);
-          touched.push(this.data.vehicles[idx]);
-        }
+    } else if (opts.vehicleId) {
+      // Claim JUST the picked shift's slot — the driver's other holdings
+      // (and the other shift's occupant) are untouched.
+      const idx = this.data.vehicles.findIndex((v) => v.id === opts.vehicleId);
+      const slotOccupant = shift === 'day'
+        ? this.data.vehicles[idx].currentDriverId
+        : this.data.vehicles[idx].nightDriverId;
+      if (slotOccupant !== empId) {
+        this.data.vehicles[idx] = setSlot(this.data.vehicles[idx], empId);
+        liveSyncVehicle(this.data.vehicles[idx]);
+        touched.push(this.data.vehicles[idx]);
       }
     }
     if (touched.length > 0) this.save();

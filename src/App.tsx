@@ -45,6 +45,7 @@ function AppContent() {
     locations,
     subLocations,
     issues,
+    scraps,
     productionBatches,
     batchMixes,
     inventoryUnits,
@@ -681,6 +682,7 @@ function AppContent() {
           {activeTab === 'issue' && hasPermission('manage_inventory') && (
             <IssuesView
               issues={issues}
+              scraps={scraps}
               items={items}
               locations={locations}
               subLocations={subLocations}

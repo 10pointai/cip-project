@@ -368,7 +368,7 @@ export function VehicleDetailPage({ vehicle, sales, onBack, onEdit, onOpenRst }:
             <DetailCell label="Ownership">
               {vehicle.ownership ? <span className="capitalize">{vehicle.ownership}</span> : '—'}
             </DetailCell>
-            <DetailCell label="Current Driver">
+            <DetailCell label="Day Shift Driver">
               {driver ? (
                 <span>
                   {driver.name}
@@ -381,6 +381,26 @@ export function VehicleDetailPage({ vehicle, sales, onBack, onEdit, onOpenRst }:
               ) : (
                 <span className="text-[var(--color-on-surface-variant)] font-normal">Unassigned</span>
               )}
+            </DetailCell>
+            {/* NIGHT-SHIFT DRIVER (2026-12-17, two drivers per vehicle) */}
+            <DetailCell label="Night Shift Driver">
+              {(() => {
+                const night = (vehicle as any).nightDriverId
+                  ? employees.find((e) => e.id === (vehicle as any).nightDriverId)
+                  : undefined;
+                return night ? (
+                  <span>
+                    {night.name}
+                    {night.salaryBase ? (
+                      <span className="text-[10px] font-semibold text-[var(--color-on-surface-variant)] ml-1.5">
+                        {formatCurrency(night.salaryBase)}/{night.salaryType === 'daily' ? 'day' : 'mo'}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : (
+                  <span className="text-[var(--color-on-surface-variant)] font-normal">Unassigned</span>
+                );
+              })()}
             </DetailCell>
             <DetailCell label="Insurance">
               {vehicle.insuranceMonthlyAmount || vehicle.insuranceExpiry ? (

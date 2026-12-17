@@ -8,6 +8,7 @@ import {
   ClipboardPaste,
   CheckCircle2,
   Boxes,
+  Ban,
 } from 'lucide-react';
 import { Party, Item, ItemLocation, CompanySettings, SalesStage, BatchMix, isInternalParty } from '../../types';
 import { cloudStore } from '../../services/cloudStore';
@@ -67,6 +68,10 @@ interface BulkDoc {
   locationId: string;
   /** Compulsory fleet vehicle attachment (same rule as the Add Sale form) */
   vehicleId: string;
+  /** DISPATCH DRIVER (2026-12-17, optional Select Driver column): one of the
+   *  attached vehicle's day/night drivers — blank = explicitly NO driver for
+   *  this trip (never the day fallback); 'day'/'night' resolved at save. */
+  driverId: string;
   /** Outsourced plate — set when vehicleId is the '__out__' marker */
   outsourcedNo: string;
   /** Load weight of the whole document — ONE common value for all its items
@@ -136,6 +141,7 @@ const emptyDoc = (): BulkDoc => ({
   partyKind: 'party',
   locationId: '',
   vehicleId: '',
+  driverId: '',
   outsourcedNo: '',
   weight: '',
   siteAddress: '',
@@ -189,6 +195,12 @@ export function BulkSalesCreateModal({
 }: BulkSalesCreateModalProps) {
   const [docs, setDocs] = useState<BulkDoc[]>([]);
   const [error, setError] = useState<string | null>(null);
+  // CREATE CANCELLED RST (2026-12-17): batch-level toggle, DISABLED by
+  // default. When ON every row of the batch records a plain cancelled RST
+  // entry — the only captured inputs are Type (fixed to Sales Order), REF/RST
+  // and Date; the entry books NO ledger voucher, NO stock movement and NO
+  // party, and is FROZEN forever (no edit/stage/delete afterwards).
+  const [cancelledRstMode, setCancelledRstMode] = useState(false);
   const [isPasteOpen, setIsPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [pasteReport, setPasteReport] = useState<{ ok: number; badParties: string[]; badItems: string[] } | null>(null);
@@ -207,12 +219,23 @@ export function BulkSalesCreateModal({
   useEffect(() => {
     if (!isOpen) return;
     setDocs(Array.from({ length: 1 }, emptyDoc));
+    setCancelledRstMode(false); // the toggle always opens DISABLED
     setError(null);
     setIsPasteOpen(false);
     setPasteText('');
     setPasteReport(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
+
+  // Toggling flips the whole batch to the simplified cancelled-RST entry
+  // grid — the rows are reset (one clean row per side) so no stale party /
+  // item / vehicle data rides along a mode switch.
+  const toggleCancelledRst = () => {
+    setCancelledRstMode((v) => !v);
+    setDocs([emptyDoc()]);
+    setError(null);
+    setPasteReport(null);
+  };
 
   const productItems = useMemo(() => items.filter((i) => i.type === 'product' && i.isActive), [items]);
 
@@ -236,10 +259,11 @@ export function BulkSalesCreateModal({
   }, [isOpen]);
 
   // Driver-mapped vehicles ONLY (2026-11-30 client rule): a sales order's
-  // dispatch vehicle must carry a mapped driver — unmapped trucks never
-  // appear in the list and the batch save refuses them.
+  // dispatch vehicle must carry a mapped driver — at least ONE of its two
+  // shift slots (day or night — 2026-12-17); unmapped trucks never appear
+  // in the list and the batch save refuses them.
   const mappedFleetVehicles = useMemo(
-    () => fleetVehicles.filter((v) => !!v.currentDriverId),
+    () => fleetVehicles.filter((v) => !!v.currentDriverId || !!(v as any).nightDriverId),
     [fleetVehicles]
   );
 
@@ -405,6 +429,19 @@ export function BulkSalesCreateModal({
   // Outsource check: an outsourced vehicle books NO transport cost — the
   // rate/GST inputs are disabled (forced 0) and the include-toggle is off
   const isOutsourcedDoc = (doc: BulkDoc) => doc.vehicleId === '__out__';
+
+  /** SELECT DRIVER (2026-12-17): the attached vehicle's two drivers (day =
+   *  its legacy assigned driver, night = its night-shift driver). Optional —
+   *  an empty pick means this trip carries NO driver at all. Names ride the
+   *  hydrated vehicle rows (JOINed live from the employees master). */
+  const vehicleDriverOptions = (doc: BulkDoc): Array<{ value: string; label: string; sub?: string }> => {
+    const veh = fleetVehicles.find((v) => v.id === doc.vehicleId) as any;
+    if (!veh) return [];
+    const out: Array<{ value: string; label: string; sub?: string }> = [];
+    if (veh.currentDriverId) out.push({ value: veh.currentDriverId, label: veh.currentDriverName || 'Day driver', sub: 'Day shift driver' });
+    if (veh.nightDriverId) out.push({ value: veh.nightDriverId, label: veh.nightDriverName || 'Night driver', sub: 'Night shift driver' });
+    return out;
+  };
   const fleetCostOf = (doc: BulkDoc) =>
     doc.includeTransport && !isOutsourcedDoc(doc)
       ? round2(toNum(doc.weight) * toNum(doc.distanceKm) * toNum(doc.freightRate))
@@ -540,6 +577,9 @@ export function BulkSalesCreateModal({
 
   const importPaste = useCallback(
     (text: string) => {
+      // Cancelled RST entries import nothing — a party/items paste is
+      // meaningless for a plain registration.
+      if (cancelledRstMode) return;
       const lines = text
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -628,6 +668,8 @@ export function BulkSalesCreateModal({
   // Pasting DIRECTLY anywhere onto the grid (Ctrl+V) fills new rows — the
   // fastest path from a spreadsheet to a batch of documents.
   const handleGridPaste = (e: React.ClipboardEvent) => {
+    // No paste import in cancelled-RST mode — see importPaste
+    if (cancelledRstMode) return;
     // Leave the textarea and every text/number input's own paste intact
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return;
@@ -662,6 +704,36 @@ export function BulkSalesCreateModal({
       }
       if (num) firstSeenNum.set(num, i);
     }
+
+    // CREATE CANCELLED RST (2026-12-17): the simplified batch — each row folds
+    // into ONE plain cancelled RST payload (RST number + date only; the server
+    // forces the sales-order stage, books no ledger and moves no stock, and
+    // the entry is frozen the moment it lands).
+    if (cancelledRstMode) {
+      for (let i = 0; i < docs.length; i++) {
+        const doc = docs[i];
+        if (!doc.date) {
+          setError(`Row ${i + 1}: Please pick the RST date.`);
+          return;
+        }
+        onAddSale({
+          saleNumber: finalNumbers[i] || undefined,
+          date: doc.date,
+          isCancelledRst: true,
+          items: [],
+          stage: {
+            stageType: 'sales_order',
+            ...(finalNumbers[i] ? { stageNumber: finalNumbers[i] } : {}),
+            date: doc.date,
+            updateInventory: false,
+            updateCash: false,
+          },
+        });
+      }
+      onClose();
+      return;
+    }
+
     for (let i = 0; i < docs.length; i++) {
       const doc = docs[i];
       const num = finalNumbers[i] || `document ${i + 1}`;
@@ -715,9 +787,18 @@ export function BulkSalesCreateModal({
           setError(`Document ${i + 1} (${num}): Attach a fleet vehicle or mark the vehicle as Outsourced — sales orders always carry a dispatch trip.`);
           return;
         }
-        // DRIVER MAPPING IS COMPULSORY (2026-11-30)
-        if (!attachedVeh.currentDriverId) {
-          setError(`Document ${i + 1} (${num}): Vehicle ${attachedVeh.vehicleNo} has no driver mapped — map a driver under Logistics → Vehicles & Machinery, or attach a driver-mapped vehicle.`);
+        // DRIVER MAPPING IS COMPULSORY (2026-11-30) — at least ONE shift-slot
+        // driver (day OR night — 2026-12-17, two drivers per vehicle). The
+        // SELECT DRIVER column itself stays optional (blank = driver-less
+        // trip); this rule is about the vehicle's equipment, not the trip's.
+        if (!attachedVeh.currentDriverId && !(attachedVeh as any).nightDriverId) {
+          setError(`Document ${i + 1} (${num}): Vehicle ${attachedVeh.vehicleNo} has no driver mapped — map a day or night driver under Logistics → Vehicles & Machinery, or attach a driver-mapped vehicle.`);
+          return;
+        }
+        // An explicitly chosen driver must belong to THIS vehicle (one of its
+        // two shift slots)
+        if (doc.driverId && doc.driverId !== attachedVeh.currentDriverId && doc.driverId !== (attachedVeh as any).nightDriverId) {
+          setError(`Document ${i + 1} (${num}): The selected driver is not one of ${attachedVeh.vehicleNo}'s assigned (day/night) drivers — choose from the vehicle's own drivers.`);
           return;
         }
       }
@@ -917,6 +998,10 @@ export function BulkSalesCreateModal({
         ...(doc.vehicleId === '__out__'
           ? { vehicleNo: doc.outsourcedNo.trim().toUpperCase() }
           : { vehicleId: doc.vehicleId }),
+        // SELECT DRIVER (2026-12-17): the explicit driver choice — one of the
+        // vehicle's day/night drivers, or '' for a driver-less trip (never
+        // the day fallback). Outsourced rows carry no fleet driver at all.
+        ...((doc.vehicleId === '__out__' || !doc.vehicleId) ? {} : { driverId: doc.driverId || '' }),
         // ONE common load weight for the whole document (rides the sale master;
         // the trip slip's load derives from it — no per-line splitting)
         weightTonnes: Number(doc.weight) || undefined,
@@ -1018,11 +1103,132 @@ export function BulkSalesCreateModal({
 
           
 
+          {/* CREATE CANCELLED RST (2026-12-17) — batch-level toggle, off by
+              default. ON: every row records a plain cancelled RST (type fixed
+              Sales Order; only RST number + date captured; no party/items/
+              vehicle/ledger/stock; the entry is frozen forever). */}
+          <div className={`rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${cancelledRstMode ? 'border-[var(--color-error)]/40 bg-[var(--color-error-container)]/30' : 'border-[var(--color-outline-variant)] bg-[var(--color-surface-container-lowest)]'}`}>
+            <div className="flex items-center gap-2.5">
+              <span className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-black uppercase tracking-wider ${cancelledRstMode ? 'bg-[var(--color-error)] text-[var(--color-on-error)]' : 'bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)]'}`}>
+                <Ban className="w-3.5 h-3.5" />
+                {cancelledRstMode ? 'Cancelled RST — ON' : 'Create Cancelled RST'}
+              </span>
+              <p className="text-[11px] text-[var(--color-on-surface-variant)] font-medium">
+                {cancelledRstMode
+                  ? 'Every row records a plain cancelled RST — only Type (Sales Order), RST number and Date. No ledger, no stock, frozen forever.'
+                  : 'Toggle on to record plain cancelled RST entries (no party, items, ledger or stock movement).'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={toggleCancelledRst}
+              className={`relative shrink-0 w-12 h-6 rounded-full transition-colors ${cancelledRstMode ? 'bg-[var(--color-error)]' : 'bg-[var(--color-surface-container-highest)]'}`}
+              title={cancelledRstMode ? 'Recording CANCELLED RST entries — click to record normal documents' : 'Record CANCELLED RST entries'}
+            >
+              <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-[var(--color-surface-container-lowest)] shadow transition-transform ${cancelledRstMode ? 'translate-x-6' : ''}`} />
+            </button>
+          </div>
+
+          {/* CREATE CANCELLED RST (2026-12-17) — the simplified grid: one row
+              per RST, only Type (fixed to Sales Order) / REF-RST / Date. */}
+          {cancelledRstMode && (
+            <div className="border border-[var(--color-outline-variant)] rounded-2xl bg-[var(--color-surface-container)] overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left min-w-[620px]">
+                  <thead>
+                    <tr className="bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)] font-bold text-[11px] uppercase border-b border-[var(--color-outline-variant)]">
+                      <th className="py-2.5 px-2 w-12 text-center">#</th>
+                      <th className="py-2.5 px-2 w-56">Type</th>
+                      <th className="py-2.5 px-3 min-w-[224px]">RST Number</th>
+                      <th className="py-2.5 px-3 w-56">Date</th>
+                      <th className="py-2.5 px-2 w-16"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--color-outline-variant)]/60">
+                    {docs.map((doc, di) => (
+                      <tr key={doc.id} className="bg-[var(--color-surface-container-lowest)]">
+                        <td className="py-2 px-2 text-center">
+                          <span className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-[var(--color-surface-container-high)] text-[11px] font-black text-[var(--color-on-surface-variant)]">
+                            {di + 1}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2">
+                          {/* Type is FIXED to Sales Order */}
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--color-success-container)] text-[var(--color-on-success-container)] text-xs font-bold">
+                            <Layers className="w-3.5 h-3.5" />
+                            Sales Order
+                          </span>
+                          <p className="mt-1 text-[9px] font-semibold text-[var(--color-on-surface-variant)]">
+                            Cancelled RST — plain registration
+                          </p>
+                        </td>
+                        <td className="py-2 px-3">
+                          {/* RST number: prefilled with the batch's RST serial,
+                              editable; cleared = the server mints the next one */}
+                          <input
+                            type="text"
+                            value={doc.number ?? (docNumbers[di] || '')}
+                            onChange={(e) => patchDoc(doc.id, { number: e.target.value })}
+                            placeholder={docNumbers[di] || '—'}
+                            title="RST number — prefilled, editable"
+                            className={`w-full px-2 py-1.5 bg-[var(--color-surface-container)] border rounded-lg text-[13px] font-black text-[var(--color-on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)] ${doc.number !== undefined && doc.number.trim() && doc.number.trim() !== docNumbers[di] ? 'border-[var(--color-primary)]' : 'border-[var(--color-outline-variant)]'}`}
+                          />
+                          <span className="block text-[9px] text-[var(--color-on-surface-variant)] font-semibold mt-0.5">
+                            No items · no party · no ledger · no stock
+                          </span>
+                        </td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="date"
+                            value={doc.date}
+                            onChange={(e) => patchDoc(doc.id, { date: e.target.value })}
+                            className="w-full px-2 py-1.5 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-lg text-[13px] font-medium text-[var(--color-on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+                          />
+                        </td>
+                        <td className="py-2 px-2">
+                          <button
+                            type="button"
+                            onClick={() => removeDoc(doc.id)}
+                            disabled={docs.length === 1}
+                            className="p-2 text-[var(--color-on-surface-variant)] hover:text-[var(--color-error)] hover:bg-[var(--color-error-container)] rounded-xl transition-colors disabled:opacity-30 disabled:pointer-events-none"
+                            title="Remove row"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex items-center justify-between gap-2 px-4 py-3 border-t border-[var(--color-outline-variant)] bg-[var(--color-surface-container)]">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => addDocument(1)}
+                    className="inline-flex items-center gap-1 px-4 py-1.5 bg-[var(--color-primary)] text-[var(--color-on-primary)] rounded-full text-xs font-bold hover:opacity-90 transition-all"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Row
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => addDocument(5)}
+                    className="inline-flex items-center gap-1 px-4 py-1.5 border border-[var(--color-outline-variant)] text-[var(--color-on-surface)] rounded-full text-xs font-bold hover:bg-[var(--color-surface-container-high)] transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add 5 Rows
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* The grid — one ROW per item line; a document's lines sit together,
-              its document-level columns spanning them */}
+              its document-level columns spanning them. SUPPRESSED while the
+              cancelled-RST toggle is ON (only Type / RST number / Date apply). */}
+          {!cancelledRstMode && (
           <div className="border border-[var(--color-outline-variant)] rounded-2xl bg-[var(--color-surface-container)] overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left min-w-[4160px]">
+              <table className="w-full text-left min-w-[4400px]">
                 <thead>
                   <tr className="bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)] font-bold text-[11px] uppercase border-b border-[var(--color-outline-variant)]">
                     <th className="py-2.5 px-2 w-12 text-center">#</th>
@@ -1043,6 +1249,7 @@ export function BulkSalesCreateModal({
                         (2026-10-28): stock deducts and the flow books credit
                         automatically at the money stages — nothing to choose */}
                     <th className="py-2.5 px-3 min-w-[240px]">Vehicle *</th>
+                    <th className="py-2.5 px-3 min-w-[220px]">Driver</th>
                     <th className="py-2.5 px-3 w-36">Weight (MT)</th>
                     <th className="py-2.5 px-3 w-36">Distance (km)</th>
                     <th className="py-2.5 px-3 min-w-[300px]">Site / Drop Address</th>
@@ -1488,7 +1695,7 @@ export function BulkSalesCreateModal({
                                     />
                                     <button
                                       type="button"
-                                      onClick={() => patchDoc(doc.id, { vehicleId: '', outsourcedNo: '' })}
+                                      onClick={() => patchDoc(doc.id, { vehicleId: '', outsourcedNo: '', driverId: '' })}
                                       className="text-[9px] font-bold text-[var(--color-primary)] hover:opacity-80"
                                     >
                                       Use fleet list
@@ -1498,7 +1705,7 @@ export function BulkSalesCreateModal({
                                   <div className="mt-0.5">
                                     <SearchableSelect
                                       value={doc.vehicleId}
-                                      onChange={(v) => patchDoc(doc.id, { vehicleId: v, outsourcedNo: v === '__out__' ? '' : doc.outsourcedNo })}
+                                      onChange={(v) => patchDoc(doc.id, { vehicleId: v, outsourcedNo: v === '__out__' ? '' : doc.outsourcedNo, driverId: '' })}
                                       placeholder="Type vehicle number..."
                                       closedDisplay={(() => {
                                         const v = fleetVehicles.find((vv) => vv.id === doc.vehicleId);
@@ -1515,6 +1722,37 @@ export function BulkSalesCreateModal({
                                     />
                                   </div>
                                 )}
+                              </td>
+                              {/* SELECT DRIVER (2026-12-17, optional): the
+                                  attached vehicle's DAY or NIGHT shift driver —
+                                  blank means this trip carries NO driver. */}
+                              <td rowSpan={docRowSpan} className="py-2 px-3 align-top">
+                                {doc.vehicleId === '__out__' || !doc.vehicleId ? (
+                                  <span className="text-[var(--color-outline)] font-semibold">—</span>
+                                ) : (() => {
+                                  const opts = vehicleDriverOptions(doc);
+                                  if (opts.length === 0) {
+                                    return <span className="text-[var(--color-outline)] font-semibold text-[11px]">no driver mapped</span>;
+                                  }
+                                  return (
+                                    <div className="mt-0.5">
+                                      <SearchableSelect
+                                        value={doc.driverId}
+                                        onChange={(v) => patchDoc(doc.id, { driverId: v })}
+                                        placeholder="Optional — choose driver"
+                                        closedDisplay={
+                                          doc.driverId
+                                            ? opts.find((o) => o.value === doc.driverId)?.label || ''
+                                            : ''
+                                        }
+                                        options={opts}
+                                      />
+                                      <p className="mt-1 text-[9px] font-semibold text-[var(--color-on-surface-variant)]">
+                                        {doc.driverId ? (opts.find((o) => o.value === doc.driverId)?.sub || 'Driver selected') : 'Blank = no driver on the trip'}
+                                      </p>
+                                    </div>
+                                  );
+                                })()}
                               </td>
                               <td rowSpan={docRowSpan} className="py-2 px-3 align-top">
                                 <input
@@ -1776,7 +2014,7 @@ export function BulkSalesCreateModal({
 
             </div>
           </div>
-
+          )}
         
         </div>
 
@@ -1794,7 +2032,9 @@ export function BulkSalesCreateModal({
             onClick={handleSubmitBatch}
             className="px-6 py-2.5 bg-[var(--color-primary)] text-[var(--color-on-primary)] rounded-full text-[13px] font-semibold hover:opacity-90 transition-all shadow-xs"
           >
-            Create {docs.length} Document{docs.length !== 1 ? 's' : ''}
+            {cancelledRstMode
+              ? `Create ${docs.length} Cancelled RST${docs.length !== 1 ? 's' : ''}`
+              : `Create ${docs.length} Document${docs.length !== 1 ? 's' : ''}`}
           </button>
         </div>
       </div>

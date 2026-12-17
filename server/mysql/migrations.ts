@@ -516,6 +516,31 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
+      // 4f. Issue scraps (2026-12-17): issued stock moved to the VIRTUAL scrap
+      // location (books-only — no stock movement; qty leaves the issue's
+      // outstanding forever). Partial mark-as-sold accumulates in sold fields.
+      // FK to item_issues only (§2).
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS item_scrap_entries (
+          id VARCHAR(64) PRIMARY KEY,
+          scrap_number VARCHAR(64) NOT NULL,
+          issue_id VARCHAR(64) NOT NULL COMMENT 'FK item_issues',
+          quantity DECIMAL(15,3) NOT NULL DEFAULT 0.000,
+          scrap_date VARCHAR(32) NOT NULL,
+          notes TEXT,
+          sold_quantity DECIMAL(15,3) NOT NULL DEFAULT 0.000,
+          sold_date VARCHAR(32),
+          sold_notes TEXT,
+          sold_by_id VARCHAR(64),
+          created_by_id VARCHAR(64),
+          updated_by_id VARCHAR(64),
+          created_at VARCHAR(64) NOT NULL,
+          updated_at VARCHAR(64),
+          UNIQUE KEY uq_scrap_number (scrap_number),
+          INDEX idx_scr_issue (issue_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
       // 5. Items
       await conn.query(`
         CREATE TABLE IF NOT EXISTS items (
@@ -1032,6 +1057,7 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           ownership VARCHAR(32) DEFAULT 'owned',
           status VARCHAR(32) DEFAULT 'available',
           assigned_driver_id VARCHAR(64),
+          night_driver_id VARCHAR(64) COMMENT 'FK employees — the night-shift driver slot (2026-12-17; assigned_driver_id is the day driver)',
           current_odometer DECIMAL(12,2) DEFAULT 0.00,
           fuel_capacity_litres DECIMAL(8,2),
           fitness_expiry_date VARCHAR(32),
@@ -1054,6 +1080,14 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
       try {
         const [vehCols]: any = await conn.query('SHOW COLUMNS FROM vehicles');
         const vehColNames = (vehCols || []).map((c: any) => c.Field);
+        // TWO DRIVERS PER VEHICLE (2026-12-17): assigned_driver_id stays THE
+        // DAY driver; night_driver_id is the vehicle's night-shift driver.
+        if (vehColNames.length > 0 && !vehColNames.includes('night_driver_id')) {
+          await conn.query(
+            "ALTER TABLE vehicles ADD COLUMN night_driver_id VARCHAR(64) NULL COMMENT 'FK employees — the vehicle''s NIGHT-SHIFT driver (2026-12-17)' AFTER assigned_driver_id"
+          );
+          console.log('[MySQL Migration] Added vehicles.night_driver_id column.');
+        }
         await conn.query(`
           CREATE TABLE IF NOT EXISTS vehicle_emi_entries (
             id VARCHAR(64) PRIMARY KEY,
@@ -2189,6 +2223,7 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           status VARCHAR(32) DEFAULT 'pending',
           notes TEXT,
           vehicle_id VARCHAR(64) COMMENT 'FK vehicles — dispatch trip is auto-derived from the attachment',
+          driver_id VARCHAR(64) COMMENT 'FK employees — the sale''s chosen dispatch driver (day/night); empty string = explicitly no driver (2026-12-17)',
           site_address VARCHAR(255) COMMENT 'drop / unloading site address of the trip',
           distance_km DECIMAL(10,2) COMMENT 'planned travel distance (km)',
           weight_tonnes DECIMAL(12,3) COMMENT 'load weight of the whole order (MT) — ONE value for all items; feeds the trip slip',
@@ -2210,6 +2245,7 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           -- the auto-issued GRN it produced (§2 — names JOIN at read).
           sold_to_location_id VARCHAR(64) COMMENT 'FK item_locations — the location the goods were transferred TO',
           internal_purchase_id VARCHAR(64) COMMENT 'FK purchase_orders — the auto-generated internal GRN of this transfer',
+          is_cancelled_rst BOOLEAN DEFAULT FALSE COMMENT 'cancelled RST registration — plain entry, no ledger/stock (2026-12-17)',
           -- DONE-BY AUDIT (2026-11-21): acting user FKs (§2 — names JOIN at read).
           created_by_id VARCHAR(64),
           updated_by_id VARCHAR(64),
@@ -2869,6 +2905,21 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
             "ALTER TABLE sales_orders ADD COLUMN is_invoiced BOOLEAN DEFAULT FALSE COMMENT 'included in a consolidated sales invoice (locked + completed)' AFTER cash_applied"
           );
           console.log('[MySQL Migration] Added sales_orders.is_invoiced column.');
+        }
+        // CREATE CANCELLED RST (2026-12-17): the frozen plain-registration flag
+        if (sinvc.length > 0 && !sinvc.includes('is_cancelled_rst')) {
+          await conn.query(
+            "ALTER TABLE sales_orders ADD COLUMN is_cancelled_rst BOOLEAN DEFAULT FALSE COMMENT 'cancelled RST registration — plain entry, no ledger/stock (2026-12-17)' AFTER internal_purchase_id"
+          );
+          console.log('[MySQL Migration] Added sales_orders.is_cancelled_rst column.');
+        }
+        // DISPATCH DRIVER (2026-12-17): the sale's explicitly chosen driver
+        // (one of the vehicle's day/night drivers). '' = explicitly none.
+        if (sinvc.length > 0 && !sinvc.includes('driver_id')) {
+          await conn.query(
+            "ALTER TABLE sales_orders ADD COLUMN driver_id VARCHAR(64) NULL COMMENT 'FK employees — the sale''s chosen dispatch driver (day/night); empty string = explicitly no driver' AFTER vehicle_id"
+          );
+          console.log('[MySQL Migration] Added sales_orders.driver_id column.');
         }
         const [sinvIdxRows]: any = await conn.query('SHOW INDEX FROM sales_orders WHERE Key_name = "idx_sales_invoiced"');
         if (!sinvIdxRows || sinvIdxRows.length === 0) {

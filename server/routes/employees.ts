@@ -55,15 +55,18 @@ employeesRouter.put('/staff/:id', requirePermission('manage_employees'), async (
 });
 
 // Driver ↔ vehicle assignment from the employee's profile — the FK lives on
-// the vehicle (currentDriverId), so this is a vehicle-side write surfaced on
-// the driver; either permission holder may manage it. Body:
-// { vehicleId } claim for the driver (reassigns from a previous holder) ·
+// the vehicle (currentDriverId = day, nightDriverId = night — 2026-12-17, two
+// drivers per vehicle), so this is a vehicle-side write surfaced on the
+// driver; either permission holder may manage it. Body:
+// { vehicleId, shift?: 'day'|'night' } claim for the driver on that shift
+// (default day; the day-slot claim reassigns from the previous day holder) ·
 // { releaseVehicleId } free one vehicle the driver holds.
 employeesRouter.put('/staff/:id/assigned-vehicle', requireEitherPermission('manage_employees', 'manage_fleet'), (req, res) => {
   try {
     const opts = {
       vehicleId: typeof req.body?.vehicleId === 'string' ? req.body.vehicleId : undefined,
       releaseVehicleId: typeof req.body?.releaseVehicleId === 'string' ? req.body.releaseVehicleId : undefined,
+      shift: req.body?.shift === 'night' ? 'night' as const : 'day' as const,
     };
     if (!opts.vehicleId && !opts.releaseVehicleId) {
       return res.status(400).json({ success: false, error: 'Provide vehicleId or releaseVehicleId.' });

@@ -2,6 +2,8 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Truck,
   User,
+  Sun,
+  Moon,
   FileText,
   Plus,
   Search,
@@ -158,12 +160,18 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
   const [vehDriverPickerOpen, setVehDriverPickerOpen] = useState(false);
   const [vehDriverQuery, setVehDriverQuery] = useState('');
   const vehDriverPickerRef = useRef<HTMLDivElement | null>(null);
+  // NIGHT-SHIFT DRIVER (2026-12-17, two drivers per vehicle): the vehicle's
+  // second driver — same searchable picker pattern as the day driver.
+  const [formVehNightDriverId, setFormVehNightDriverId] = useState('');
+  const [vehNightPickerOpen, setVehNightPickerOpen] = useState(false);
+  const [vehNightQuery, setVehNightQuery] = useState('');
+  const vehNightPickerRef = useRef<HTMLDivElement | null>(null);
 
   // Vehicle modal accordions
   const [vehDetailsOpen, setVehDetailsOpen] = useState(true);
   const [vehLoanOpen, setVehLoanOpen] = useState(false);
 
-  // Close the driver search list when clicking outside it
+  // Close the driver search lists when clicking outside them
   useEffect(() => {
     if (!vehDriverPickerOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
@@ -174,6 +182,17 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [vehDriverPickerOpen]);
+  // Close the night-driver search list when clicking outside it
+  useEffect(() => {
+    if (!vehNightPickerOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (vehNightPickerRef.current && !vehNightPickerRef.current.contains(e.target as Node)) {
+        setVehNightPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [vehNightPickerOpen]);
 
   // Form States - Vehicle Loan & EMI Financing (full loan capture at register:
   // loan amount, tenure, EMI amount, due day, linked account, dates — the
@@ -412,6 +431,7 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
       setFormVehInsuranceAmount(veh.insuranceMonthlyAmount ? String(veh.insuranceMonthlyAmount) : '');
       setFormVehNotes(veh.notes || '');
       setFormVehDriverId(veh.currentDriverId || '');
+      setFormVehNightDriverId((veh as any).nightDriverId || '');
       resetEmiFields(veh.emiDetails && veh.emiDetails.hasEmi ? veh.emiDetails : undefined);
     } else {
       setEditingVehicle(null);
@@ -421,10 +441,13 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
       setFormVehInsuranceAmount('');
       setFormVehNotes('');
       setFormVehDriverId('');
+      setFormVehNightDriverId('');
       resetEmiFields();
     }
     setVehDriverPickerOpen(false);
     setVehDriverQuery('');
+    setVehNightPickerOpen(false);
+    setVehNightQuery('');
     setVehDetailsOpen(true);
     // Loan accordion: collapsed on add; on edit open only when the vehicle
     // already carries EMI details.
@@ -506,6 +529,8 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
         insuranceExpiry: formVehInsurance || undefined,
         insuranceMonthlyAmount: Number(formVehInsuranceAmount) || undefined,
         currentDriverId: formVehDriverId || undefined,
+        // NIGHT-SHIFT DRIVER (2026-12-17, two drivers per vehicle)
+        nightDriverId: formVehNightDriverId || undefined,
         currentDriverName: assignedDriver?.name || undefined,
         emiDetails,
         notes: formVehNotes || undefined,
@@ -520,6 +545,8 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
         insuranceExpiry: formVehInsurance || undefined,
         insuranceMonthlyAmount: Number(formVehInsuranceAmount) || undefined,
         currentDriverId: formVehDriverId || undefined,
+        // NIGHT-SHIFT DRIVER (2026-12-17, two drivers per vehicle)
+        nightDriverId: formVehNightDriverId || undefined,
         currentDriverName: assignedDriver?.name || undefined,
         emiDetails,
         notes: formVehNotes || undefined,
@@ -1291,7 +1318,7 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                 <tr className="border-b border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] text-[var(--color-on-surface-variant)] font-bold uppercase tracking-wider text-[11px]">
                   <th className="py-3.5 px-4 min-w-[170px]">Vehicle No</th>
                   <th className="py-3.5 px-3">Equipment Type</th>
-                  <th className="py-3.5 px-3 min-w-[170px]">Assigned Driver</th>
+                  <th className="py-3.5 px-3 min-w-[190px]">Assigned Drivers</th>
                   <th className="py-3.5 px-3 min-w-[140px]">Insurance</th>
                   <th className="py-3.5 px-3 text-right">Monthly EMI (₹)</th>
                   <th className="py-3.5 px-3 whitespace-nowrap">Next EMI Date</th>
@@ -1362,25 +1389,34 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                         <td className="py-3.5 px-3">
                           <span className="text-[var(--color-on-surface)] font-bold capitalize">{vehicle.type}</span>
                         </td>
-                        <td className="py-3.5 px-3 min-w-[170px]">
-                          {vehicle.currentDriverId ? (
-                            (() => {
-                              const drv = driverEmployees.find(e => e.id === vehicle.currentDriverId);
-                              return (
-                                <div className="flex flex-col">
-                                  <span className="text-[var(--color-on-surface)] font-bold flex items-center gap-1">
-                                    <User className="h-3.5 w-3.5 text-[var(--color-outline)]" />
-                                    {vehicle.currentDriverName || drv?.name || '—'}
+                        <td className="py-3.5 px-3 min-w-[190px]">
+                          {/* BOTH shift drivers (2026-12-17, two drivers per
+                              vehicle) — a ☀ row for the day driver and a ☾ row
+                              for the night driver. The salary line is GONE
+                              from the fleet table (user directive). */}
+                          {(() => {
+                            const dayDrv = driverEmployees.find(e => e.id === vehicle.currentDriverId);
+                            const nightDrv = driverEmployees.find(e => e.id === (vehicle as any).nightDriverId);
+                            if (!dayDrv && !nightDrv) {
+                              return <span className="text-[var(--color-on-surface-variant)] font-normal">Unassigned</span>;
+                            }
+                            return (
+                              <div className="flex flex-col gap-1">
+                                {dayDrv && (
+                                  <span className="text-[var(--color-on-surface)] font-bold flex items-center gap-1.5 min-w-0">
+                                    <Sun className="h-3.5 w-3.5 text-[var(--color-warning)] shrink-0" />
+                                    <span className="truncate">{vehicle.currentDriverName || dayDrv.name}</span>
                                   </span>
-                                  <span className="text-[9px] font-semibold text-[var(--color-on-surface-variant)] ml-5">
-                                    {drv?.salaryBase ? `${formatCurrency(drv.salaryBase)}/${drv.salaryType === 'daily' ? 'day' : 'mo'}` : '—'}
+                                )}
+                                {nightDrv && (
+                                  <span className="text-[var(--color-on-surface)] font-bold flex items-center gap-1.5 min-w-0">
+                                    <Moon className="h-3.5 w-3.5 text-[var(--color-secondary)] shrink-0" />
+                                    <span className="truncate">{(vehicle as any).nightDriverName || nightDrv.name}</span>
                                   </span>
-                                </div>
-                              );
-                            })()
-                          ) : (
-                            <span className="text-[var(--color-on-surface-variant)] font-normal">Unassigned</span>
-                          )}
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-3.5 px-3 min-w-[140px]">
                           {vehicle.insuranceMonthlyAmount || vehicle.insuranceExpiry ? (
@@ -2225,9 +2261,11 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                         </div>
                       </div>
 
-                      {/* ASSIGNED DRIVER — searchable select of driver-role employees */}
+                      {/* DAY-SHIFT DRIVER (2026-12-17 labels: the legacy
+                          "assigned driver" slot is the vehicle's day driver)
+                          — searchable select of driver-role employees */}
                       <div className="space-y-1.5 relative" ref={vehDriverPickerRef}>
-                        <label className="text-xs font-bold text-[var(--color-on-surface-variant)] uppercase">Assigned Driver</label>
+                        <label className="text-xs font-bold text-[var(--color-on-surface-variant)] uppercase">Day Shift Driver</label>
 
                         {vehDriverPickerOpen ? (
                           <input
@@ -2298,30 +2336,24 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                                 );
                               }
                               return matches.map(d => {
-                                // 1 : 1 mapping — a driver already assigned to
-                                // another vehicle stays visible but is NOT
-                                // selectable from here (this vehicle's own
-                                // current driver remains selectable on edit).
-                                const occupant = vehicles.find(v => v.currentDriverId === d.id && v.id !== editingVehicle?.id);
-                                const disabled = !!occupant;
+                                // NO EXCLUSIVITY (2026-12-17, user decision):
+                                // a driver may hold day on one vehicle, night
+                                // on another, and both shifts on the same or
+                                // different vehicles — every driver stays
+                                // selectable in both pickers.
                                 return (
                                   <button
                                     key={d.id}
                                     type="button"
-                                    disabled={disabled}
-                                    title={disabled ? `${d.name} is assigned to ${occupant?.vehicleNo} (one driver = one vehicle)` : undefined}
                                     onClick={() => {
-                                      if (disabled) return;
                                       setFormVehDriverId(d.id);
                                       setVehDriverPickerOpen(false);
                                       setVehDriverQuery('');
                                     }}
                                     className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors ${
-                                      disabled
-                                        ? 'opacity-50 cursor-not-allowed'
-                                        : formVehDriverId === d.id
-                                          ? 'bg-[var(--color-primary-container)]/40'
-                                          : 'hover:bg-[var(--color-surface-container)]'
+                                      formVehDriverId === d.id
+                                        ? 'bg-[var(--color-primary-container)]/40'
+                                        : 'hover:bg-[var(--color-surface-container)]'
                                     }`}
                                   >
                                     <span className="flex items-center gap-2 min-w-0">
@@ -2336,11 +2368,6 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                                       </span>
                                     </span>
                                     <span className="flex items-center gap-1.5 shrink-0">
-                                      {disabled && (
-                                        <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded-full bg-[var(--color-error-container)] text-[var(--color-on-error-container)] font-mono">
-                                          On {occupant?.vehicleNo}
-                                        </span>
-                                      )}
                                       <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded-full ${
                                         d.status === 'active'
                                           ? 'bg-[var(--color-success-container)] text-[var(--color-on-success-container)]'
@@ -2349,6 +2376,130 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                                         {d.status === 'active' ? 'Active' : 'Inactive'}
                                       </span>
                                       {formVehDriverId === d.id && <CheckCircle2 className="h-3.5 w-3.5 text-[var(--color-primary)]" />}
+                                    </span>
+                                  </button>
+                                );
+                              });
+                            })()}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* NIGHT-SHIFT DRIVER (2026-12-17, two drivers per
+                          vehicle) — same searchable picker as the day one;
+                          a night claim never evicts the day driver. */}
+                      <div className="space-y-1.5 relative" ref={vehNightPickerRef}>
+                        <label className="text-xs font-bold text-[var(--color-on-surface-variant)] uppercase">Night Shift Driver</label>
+
+                        {vehNightPickerOpen ? (
+                          <input
+                            type="text"
+                            autoFocus
+                            placeholder="Search drivers by name, phone or license…"
+                            value={vehNightQuery}
+                            onChange={(e) => setVehNightQuery(e.target.value)}
+                            className="w-full p-2.5 border border-[var(--color-primary)] rounded-xl text-sm bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface)] focus:outline-none"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => { setVehNightPickerOpen(true); setVehNightQuery(''); }}
+                            className={`w-full p-2.5 border border-[var(--color-outline-variant)] rounded-xl text-sm text-left flex items-center justify-between gap-2 transition-colors ${formVehNightDriverId ? 'bg-[var(--color-surface-container-lowest)]' : 'bg-[var(--color-surface-container)]'}`}
+                          >
+                            {formVehNightDriverId ? (
+                              (() => {
+                                const sel = driverEmployees.find(d => d.id === formVehNightDriverId);
+                                return sel ? (
+                                  <span className="flex items-center gap-2 min-w-0">
+                                    <span className="w-6 h-6 rounded-full bg-[var(--color-surface-container-high)] flex items-center justify-center text-[10px] font-bold text-[var(--color-on-surface)] shrink-0">
+                                      {sel.name.charAt(0)}
+                                    </span>
+                                    <span className="font-bold text-[var(--color-on-surface)] truncate">{sel.name}</span>
+                                    <span className="text-[10px] text-[var(--color-on-surface-variant)] shrink-0">{sel.phone}</span>
+                                  </span>
+                                ) : null;
+                              })()
+                            ) : (
+                              <span className="text-[var(--color-on-surface-variant)]">Search & assign the night driver…</span>
+                            )}
+                            <span className="flex items-center gap-1 shrink-0">
+                              {formVehNightDriverId && (
+                                <X
+                                  className="h-3.5 w-3.5 text-[var(--color-on-surface-variant)] hover:text-[var(--color-error)]"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setFormVehNightDriverId('');
+                                  }}
+                                />
+                              )}
+                              <User className="h-3.5 w-3.5 text-[var(--color-outline)]" />
+                            </span>
+                          </button>
+                        )}
+
+                        {vehNightPickerOpen && (
+                          <div className="max-h-48 overflow-y-auto rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-lowest)] divide-y divide-[var(--color-outline-variant)] shadow-lg">
+                            {(() => {
+                              const q = vehNightQuery.trim().toLowerCase();
+                              const matches = driverEmployees
+                                .filter(d =>
+                                  !q ||
+                                  d.name.toLowerCase().includes(q) ||
+                                  d.phone.includes(q) ||
+                                  (d.licenseNo || '').toLowerCase().includes(q))
+                                .sort((a, b) => (a.status === b.status ? a.name.localeCompare(b.name) : a.status === 'active' ? -1 : 1));
+                              if (matches.length === 0) {
+                                return (
+                                  <div className="p-4 text-center">
+                                    <User className="h-6 w-6 text-[var(--color-outline)] mx-auto mb-1.5" />
+                                    <p className="text-xs font-bold text-[var(--color-on-surface)]">No driver-role employees found</p>
+                                    <p className="text-[10px] text-[var(--color-on-surface-variant)] mt-0.5">
+                                      Add one in the Employees module with Operational Role Designation: Driver.
+                                    </p>
+                                  </div>
+                                );
+                              }
+                              return matches.map(d => {
+                                // NO EXCLUSIVITY (2026-12-17, user decision):
+                                // every driver stays selectable as a night
+                                // driver — even drivers holding day slots
+                                // elsewhere (one driver, both shifts, any mix
+                                // of vehicles).
+                                return (
+                                  <button
+                                    key={d.id}
+                                    type="button"
+                                    onClick={() => {
+                                      setFormVehNightDriverId(d.id);
+                                      setVehNightPickerOpen(false);
+                                      setVehNightQuery('');
+                                    }}
+                                    className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors ${
+                                      formVehNightDriverId === d.id
+                                        ? 'bg-[var(--color-primary-container)]/40'
+                                        : 'hover:bg-[var(--color-surface-container)]'
+                                    }`}
+                                  >
+                                    <span className="flex items-center gap-2 min-w-0">
+                                      <span className="w-6 h-6 rounded-full bg-[var(--color-surface-container-high)] flex items-center justify-center text-[10px] font-bold text-[var(--color-on-surface)] shrink-0">
+                                        {d.name.charAt(0)}
+                                      </span>
+                                      <span className="min-w-0">
+                                        <span className="text-xs font-bold text-[var(--color-on-surface)] block truncate">{d.name}</span>
+                                        <span className="text-[10px] text-[var(--color-on-surface-variant)] block truncate">
+                                          {d.phone}{d.licenseNo ? ` • ${d.licenseNo}` : ''}
+                                        </span>
+                                      </span>
+                                    </span>
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded-full ${
+                                        d.status === 'active'
+                                          ? 'bg-[var(--color-success-container)] text-[var(--color-on-success-container)]'
+                                          : 'bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]'
+                                      }`}>
+                                        {d.status === 'active' ? 'Active' : 'Inactive'}
+                                      </span>
+                                      {formVehNightDriverId === d.id && <CheckCircle2 className="h-3.5 w-3.5 text-[var(--color-primary)]" />}
                                     </span>
                                   </button>
                                 );

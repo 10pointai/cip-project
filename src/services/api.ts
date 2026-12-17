@@ -8,6 +8,7 @@ import {
   ItemLocation,
   ItemSubLocation,
   ItemIssue,
+  ItemScrapEntry,
   ProductionBatchRun,
   BatchMix,
   InventoryUnit,
@@ -550,6 +551,24 @@ class ApiClient {
       body: JSON.stringify(data),
     });
   }
+  /** SCRAP (2026-12-17): move issued stock to the virtual scrap location. */
+  public async scrapIssue(id: string, data: { quantity: number; date: string; notes?: string }): Promise<{ success: boolean; data: ItemIssue }> {
+    return this.request<{ success: boolean; data: ItemIssue }>(`/issues/${id}/scrap`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+  /** The virtual scrap location's register (2026-12-17). */
+  public async getScraps(): Promise<{ success: boolean; data: ItemScrapEntry[] }> {
+    return this.request<{ success: boolean; data: ItemScrapEntry[] }>('/issues/scrap');
+  }
+  /** MARK AS SOLD (2026-12-17): sell off a scrap entry's remaining qty. */
+  public async markScrapSold(id: string, data: { quantity: number; date: string; notes?: string }): Promise<{ success: boolean; data: ItemScrapEntry }> {
+    return this.request<{ success: boolean; data: ItemScrapEntry }>(`/issues/scrap/${id}/sold`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
 
   // Sub-locations (2026-12-16) — add/edit only, no delete endpoint
   public async getSubLocations(): Promise<{ success: boolean; data: ItemSubLocation[] }> {
@@ -910,11 +929,13 @@ class ApiClient {
   }
 
   /** Driver ↔ vehicle assignment from the employee's profile — server-side
-   *  claim/release on vehicles.currentDriverId. `{ vehicleId }` claims it
-   *  for the driver; `{ releaseVehicleId }` frees one held vehicle. */
+   *  claim/release on the vehicle's shift slots (currentDriverId = day,
+   *  nightDriverId = night — 2026-12-17, two drivers per vehicle).
+   *  `{ vehicleId, shift }` claims it for the driver on that shift;
+   *  `{ releaseVehicleId }` frees one held vehicle. */
   public async assignEmployeeVehicle(
     empId: string,
-    opts: { vehicleId?: string; releaseVehicleId?: string }
+    opts: { vehicleId?: string; releaseVehicleId?: string; shift?: 'day' | 'night' }
   ): Promise<{ success: boolean; data: Vehicle[] }> {
     return this.request<{ success: boolean; data: Vehicle[] }>(`/employees/staff/${empId}/assigned-vehicle`, {
       method: 'PUT',

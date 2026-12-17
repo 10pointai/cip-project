@@ -74,6 +74,9 @@ export interface OrderDisplay extends Order {
   sourceSaleNumber?: string;
   /** Member of a consolidated sales invoice (locked + completed) */
   isInvoiced?: boolean;
+  /** CREATE CANCELLED RST (2026-12-17): a frozen plain registration —
+   *  no edit, no stages, no delete (recorded born-cancelled) */
+  isCancelledRst?: boolean;
   /** Total line weight in tonnes (sales dispatch planning — hydrated sum) */
   weightTonnes?: number;
   // Which payment flow was applied: 'credit' (party ledger, no cash) /
@@ -175,6 +178,8 @@ export function saleToDisplay(s: Sale): OrderDisplay {
     inventoryApplied: s.inventoryApplied,
     cashApplied: s.cashApplied,
     isInvoiced: Boolean((s as any).isInvoiced),
+    // CREATE CANCELLED RST (2026-12-17): the frozen plain-registration marker
+    isCancelledRst: Boolean((s as any).isCancelledRst) || undefined,
     settlementType: (s as any).settlementType || undefined,
     settlementAccountId: (s as any).settlementAccountId || undefined,
     settlementAccountName: (s as any).settlementAccountName || undefined,
@@ -287,7 +292,11 @@ export const salesStageActionMenu = (order: OrderDisplay): Array<{ stageType: Sa
 };
 
 export const isSaleLocked = (order: OrderDisplay) =>
-  (order.stage || 'sales_order') === 'sales_invoice' || Boolean(order.isInvoiced);
+  (order.stage || 'sales_order') === 'sales_invoice' ||
+  Boolean(order.isInvoiced) ||
+  // CREATE CANCELLED RST (2026-12-17): a frozen plain registration — the
+  // actions menu collapses into a "locked" notice for it
+  Boolean(order.isCancelledRst);
 export const editLabelFor = (order: OrderDisplay) =>
   (order.stage || 'sales_order') === 'quotation' ? 'Edit Quotation' : 'Edit Sales Order';
 

@@ -1828,6 +1828,17 @@ export function OrdersView({
                               sales_invoice: 'bg-[var(--color-success-container)] text-[var(--color-on-success-container)] border border-[var(--color-success)]/20',
                             };
                             const stage = order.stage || 'sales_order';
+                            // CREATE CANCELLED RST (2026-12-17): the stage chip
+                            // is REPLACED by the cancelled-RST badge — a plain
+                            // registration, never a live sales order
+                            if (order.isCancelledRst) {
+                              return (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-[var(--color-error-container)] text-[var(--color-on-error-container)] border border-[var(--color-error)]/20">
+                                  <Ban className="w-3 h-3" />
+                                  Cancelled RST
+                                </span>
+                              );
+                            }
                             return (
                               <span
                                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
@@ -2042,7 +2053,9 @@ export function OrdersView({
                 <div className="px-3 py-3 border-t border-[var(--color-outline-variant)]/50 text-[10px] font-bold text-[var(--color-error)] flex items-center gap-2">
                   <Ban className="w-3.5 h-3.5" />{' '}
                   {target.type === 'sales'
-                    ? (target.isInvoiced ? 'Sale locked — included in an invoice' : 'Legacy invoiced sale — locked')
+                    ? (target.isCancelledRst
+                        ? 'Cancelled RST — plain registration, frozen'
+                        : target.isInvoiced ? 'Sale locked — included in an invoice' : 'Legacy invoiced sale — locked')
                     : (target.isInternal
                         ? `Internal transfer GRN — system-owned by sale ${target.sourceSaleNumber || ''} (edit/cancel the sale instead)`
                         : 'Purchase locked — goods received')}

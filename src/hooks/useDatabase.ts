@@ -10,6 +10,7 @@ import {
   ItemLocation,
   ItemSubLocation,
   ItemIssue,
+  ItemScrapEntry,
   ProductionBatchRun,
   BatchMix,
   InventoryUnit,
@@ -47,6 +48,7 @@ export function useDatabase() {
   const [locations, setLocations] = useState<ItemLocation[]>(() => cloudStore.getLocations());
   const [subLocations, setSubLocations] = useState<ItemSubLocation[]>(() => cloudStore.getSubLocations());
   const [issues, setIssues] = useState<ItemIssue[]>(() => cloudStore.getIssues());
+  const [scraps, setScraps] = useState<ItemScrapEntry[]>(() => cloudStore.getScraps());
   const [productionBatches, setProductionBatches] = useState<ProductionBatchRun[]>(() => cloudStore.getProductionBatches());
   const [batchMixes, setBatchMixes] = useState<BatchMix[]>(() => cloudStore.getBatchMixes());
   const [inventoryUnits, setInventoryUnits] = useState<InventoryUnit[]>(() => cloudStore.getInventoryUnits());
@@ -87,6 +89,7 @@ export function useDatabase() {
     setLocations(cloudStore.getLocations());
     setSubLocations(cloudStore.getSubLocations());
     setIssues(cloudStore.getIssues());
+    setScraps(cloudStore.getScraps());
     setProductionBatches(cloudStore.getProductionBatches());
     setBatchMixes(cloudStore.getBatchMixes());
     setInventoryUnits(cloudStore.getInventoryUnits());
@@ -148,6 +151,7 @@ export function useDatabase() {
     locations,
     subLocations,
     issues,
+    scraps,
     productionBatches,
     batchMixes,
     inventoryUnits,

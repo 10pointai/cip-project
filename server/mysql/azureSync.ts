@@ -13,6 +13,7 @@ import {
   ItemIssue,
   ItemIssueReturn,
   ItemIssueConsumption,
+  ItemScrapEntry,
   ProductionBatchRun,
   BatchMix,
   BatchMixIngredient,
@@ -506,6 +507,30 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
       } catch (conErr: any) {
         console.warn('[Azure MySQL] item_issue_consumptions load skipped:', conErr.message);
       }
+      // ISSUE SCRAPS (2026-12-17): the virtual scrap location's register
+      // (books-only rows).
+      let itemScraps: ItemScrapEntry[] = [];
+      try {
+        const [scrRows]: [any[], any] = await conn.query('SELECT * FROM item_scrap_entries ORDER BY created_at DESC');
+        itemScraps = scrRows.map((r) => ({
+          id: r.id,
+          scrapNumber: r.scrap_number,
+          issueId: r.issue_id,
+          quantity: Number(r.quantity) || 0,
+          scrapDate: r.scrap_date,
+          notes: r.notes || undefined,
+          soldQuantity: Number(r.sold_quantity) || 0,
+          soldDate: r.sold_date || undefined,
+          soldNotes: r.sold_notes || undefined,
+          soldById: r.sold_by_id || undefined,
+          createdAt: r.created_at,
+          updatedAt: r.updated_at || undefined,
+          createdById: r.created_by_id || undefined,
+          updatedById: r.updated_by_id || undefined,
+        }));
+      } catch (scrErr: any) {
+        console.warn('[Azure MySQL] item_scrap_entries load skipped:', scrErr.message);
+      }
 
       // 6b. TRACKABLE INVENTORY — unit register + lifecycle log. FK-only rows;
       // every display (item name, storage location, vehicle number, supplier,
@@ -714,12 +739,14 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
           `SELECT so.*, p.name AS party_display,
                   sloc.name AS sold_location_display,
                   acc.name AS settlement_account_display,
+                  sd.name AS sale_driver_display,
                   iv.voucher_number AS invoice_voucher_display,
                   sv.voucher_number AS settlement_voucher_display
            FROM sales_orders so
            LEFT JOIN parties p ON p.id = so.party_id
            LEFT JOIN item_locations sloc ON sloc.id = so.sold_to_location_id
            LEFT JOIN cash_bank_accounts acc ON acc.id = so.settlement_account_id
+           LEFT JOIN employees sd ON sd.id = so.driver_id AND so.driver_id <> ''
            LEFT JOIN transactions iv ON iv.id = so.invoice_voucher_id
            LEFT JOIN transactions sv ON sv.id = so.settlement_voucher_id
            ORDER BY so.date DESC, so.created_at DESC`
@@ -828,13 +855,23 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             distanceKm: so.distance_km !== null && so.distance_km !== undefined ? numOr(so.distance_km) : undefined,
             weightTonnes: so.weight_tonnes !== null && so.weight_tonnes !== undefined ? numOr(so.weight_tonnes) : (lineWeightSum > 0 ? lineWeightSum : undefined),
             vehicleNo: so.vehicle_no || undefined,
-            driverName: so.driver_name || undefined,
+            // DISPATCH DRIVER (2026-12-17): the explicit FK ('' = explicitly
+            // none — the trip carries no driver); undefined = legacy derive
+            // (day driver, whose name rides the synced driver_name snapshot).
+            driverId: so.driver_id !== null && so.driver_id !== undefined
+              ? (so.driver_id === '' ? '' : so.driver_id)
+              : undefined,
+            driverName: so.driver_id !== null && so.driver_id !== undefined
+              ? (so.driver_id === '' ? undefined : so.sale_driver_display || undefined)
+              : (so.driver_name || undefined),
             transportCharges: numOr(so.transport_charges),
             freightRatePerTonne: so.freight_rate_per_tonne !== null && so.freight_rate_per_tonne !== undefined ? numOr(so.freight_rate_per_tonne) : undefined,
             freightGstRate: so.freight_gst_rate !== null && so.freight_gst_rate !== undefined ? numOr(so.freight_gst_rate) : undefined,
             inventoryApplied: Boolean(so.inventory_applied),
             cashApplied: Boolean(so.cash_applied),
             isInvoiced: Boolean(so.is_invoiced),
+            // CREATE CANCELLED RST (2026-12-17): the frozen plain-registration flag
+            isCancelledRst: Boolean(so.is_cancelled_rst),
             settlementType: so.settlement_type || (so.settlement_voucher_id ? 'account' : undefined),
             settlementAccountId: so.settlement_account_id || undefined,
             settlementAccountName: so.settlement_account_display || undefined, // live view (§2)
@@ -1087,9 +1124,10 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
 
       // 9. Vehicles & Drivers
       const [vehRows]: [any[], any] = await conn.query(`
-        SELECT v.*, e.name AS assigned_driver_name
+        SELECT v.*, e.name AS assigned_driver_name, e2.name AS night_driver_name
         FROM vehicles v
         LEFT JOIN employees e ON e.id = v.assigned_driver_id
+        LEFT JOIN employees e2 ON e2.id = v.night_driver_id
         ORDER BY v.registration_number ASC
       `);
       const vehicles: Vehicle[] = vehRows.map((v) => ({
@@ -1100,9 +1138,12 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         ownership: (v.ownership as any) || 'owned',
         status: (v.status as any) || 'available',
         currentDriverId: v.assigned_driver_id || undefined,
-        // Driver name JOINed from the employees master (FK-only storage) —
-        // an employee rename propagates to every vehicle display.
+        // Driver names JOINed from the employees master (FK-only storage) —
+        // employee renames propagate to every vehicle display.
         currentDriverName: v.assigned_driver_name || undefined,
+        // NIGHT-SHIFT DRIVER (2026-12-17, two drivers per vehicle)
+        nightDriverId: v.night_driver_id || undefined,
+        nightDriverName: v.night_driver_name || undefined,
         insuranceExpiry: v.insurance_expiry_date || undefined,
         insuranceMonthlyAmount: parseNum(v.insurance_monthly_amount) || undefined,
         fitnessExpiry: v.fitness_expiry_date || undefined,
@@ -1620,6 +1661,7 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         issues,
         issueReturns,
         issueConsumptions,
+        itemScraps,
         productionBatches,
         batchMixes,
         inventoryUnits,
@@ -1928,8 +1970,8 @@ export async function liveSyncSale(sale: Sale, isDelete = false) {
   try {
     await pool.query(
       // DONE-BY AUDIT (2026-11-21): actor ids ride the row (§2 — names at read).
-      `REPLACE INTO sales_orders (id, sale_number, party_id, date, status, notes, vehicle_id, site_address, distance_km, weight_tonnes, vehicle_no, driver_name, transport_charges, freight_rate_per_tonne, freight_gst_rate, inventory_applied, cash_applied, is_invoiced, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, sold_to_location_id, internal_purchase_id, created_by_id, updated_by_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `REPLACE INTO sales_orders (id, sale_number, party_id, date, status, notes, vehicle_id, driver_id, site_address, distance_km, weight_tonnes, vehicle_no, driver_name, transport_charges, freight_rate_per_tonne, freight_gst_rate, inventory_applied, cash_applied, is_invoiced, is_cancelled_rst, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, sold_to_location_id, internal_purchase_id, created_by_id, updated_by_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sale.id,
         sale.saleNumber,
@@ -1938,6 +1980,11 @@ export async function liveSyncSale(sale: Sale, isDelete = false) {
         sale.status || 'pending',
         sale.notes || null,
         sale.vehicleId || null,
+        // DISPATCH DRIVER (2026-12-17): '' persists as an empty string (the
+        // explicit "no driver" marker); undefined/null = legacy derive.
+        (sale as any).driverId !== undefined && (sale as any).driverId !== null
+          ? String((sale as any).driverId) === '' ? '' : (sale as any).driverId
+          : null,
         sale.siteAddress || null,
         sale.distanceKm !== undefined && sale.distanceKm !== null ? sale.distanceKm : null,
         sale.weightTonnes !== undefined && sale.weightTonnes !== null ? sale.weightTonnes : null,
@@ -1949,6 +1996,7 @@ export async function liveSyncSale(sale: Sale, isDelete = false) {
         sale.inventoryApplied ? 1 : 0,
         sale.cashApplied ? 1 : 0,
         (sale as any).isInvoiced ? 1 : 0,
+        (sale as any).isCancelledRst ? 1 : 0,
         (sale as any).settlementType || null,
         sale.settlementAccountId || null,
         sale.paymentMode || null,
@@ -2502,9 +2550,9 @@ export async function liveSyncVehicle(v: Vehicle, isDelete = false) {
     } else {
       await pool.query(
         // DONE-BY AUDIT (2026-11-21): actor ids ride the row (§2 — names at read).
-        `REPLACE INTO vehicles (id, registration_number, type, capacity_tonnes, tare_weight_kg, status, assigned_driver_id, current_odometer, fuel_capacity_litres, fitness_expiry_date, insurance_expiry_date, insurance_monthly_amount, puc_expiry_date, notes, is_active, created_by_id, updated_by_id, created_at, updated_at,
+        `REPLACE INTO vehicles (id, registration_number, type, capacity_tonnes, tare_weight_kg, status, assigned_driver_id, night_driver_id, current_odometer, fuel_capacity_litres, fitness_expiry_date, insurance_expiry_date, insurance_monthly_amount, puc_expiry_date, notes, is_active, created_by_id, updated_by_id, created_at, updated_at,
           emi_has_emi, emi_financier_name, emi_loan_account_number, emi_amount, emi_due_day, emi_activated_on, emi_loan_start_date, emi_loan_end_date, emi_total_loan_amount, emi_interest_rate, emi_tenure_months, emi_paid_count, emi_account_id, emi_auto_debit_account, emi_status, emi_last_payment_date, emi_notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           v.id,
           v.vehicleNo,
@@ -2513,6 +2561,7 @@ export async function liveSyncVehicle(v: Vehicle, isDelete = false) {
           0,
           v.status || 'available',
           v.currentDriverId || null,
+          (v as any).nightDriverId || null,
           0,
           200,
           v.fitnessExpiry || null,
@@ -3276,6 +3325,21 @@ export async function liveSyncIssueConsumption(con: ItemIssueConsumption) {
     );
   } catch (e: any) {
     console.error('[Azure MySQL LiveSync] Failed to sync issue consumption:', e.message);
+  }
+}
+
+/** ISSUE SCRAPS (2026-12-17): the virtual scrap location's register (FK
+ *  issue_id; mark-as-sold rides the same row's sold_* fields). */
+export async function liveSyncScrapEntry(scr: ItemScrapEntry) {
+  const pool = getMysqlPool();
+  if (!pool) return;
+  try {
+    await pool.query(
+      `REPLACE INTO item_scrap_entries (id, scrap_number, issue_id, quantity, scrap_date, notes, sold_quantity, sold_date, sold_notes, sold_by_id, created_by_id, updated_by_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [scr.id, scr.scrapNumber, scr.issueId, Number(scr.quantity) || 0, scr.scrapDate, scr.notes || null, Number(scr.soldQuantity) || 0, scr.soldDate || null, scr.soldNotes || null, scr.soldById || null, scr.createdById || null, scr.updatedById || null, scr.createdAt || new Date().toISOString(), scr.updatedAt || null]
+    );
+  } catch (e: any) {
+    console.error('[Azure MySQL LiveSync] Failed to sync scrap entry:', e.message);
   }
 }
 

@@ -1,7 +1,7 @@
 import { executeMysqlQuery, executeMysqlOne } from './queryClient';
 import { isMysqlConfigured } from './connection';
 import { resolveActorNames } from './financeService';
-import { Item, ItemAttributeKey, ItemCategory, ItemUnit, ItemLocation, ItemSubLocation, ItemIssue, ProductionBatchRun, BatchMix, Vehicle, Driver, TripSlip, VehicleExpenseEntry, ItemStockAdjustment, StockMovementLog, Sale, Purchase, SaleInvoice, InventoryUnit, InventoryUnitEvent, InventoryUnitStatus, InventoryUnitEventType } from '../../src/types';
+import { Item, ItemAttributeKey, ItemCategory, ItemUnit, ItemLocation, ItemSubLocation, ItemIssue, ItemScrapEntry, ProductionBatchRun, BatchMix, Vehicle, Driver, TripSlip, VehicleExpenseEntry, ItemStockAdjustment, StockMovementLog, Sale, Purchase, SaleInvoice, InventoryUnit, InventoryUnitEvent, InventoryUnitStatus, InventoryUnitEventType } from '../../src/types';
 import { serverDb } from '../db';
 import { computeItemValuation } from '../inventoryValuation';
 import { resolveUnitIdByCode, liveSyncTripSlip, mapSubLocationRow } from './azureSync';
@@ -296,7 +296,16 @@ export async function fetchIssuesDirect(): Promise<ItemIssue[]> {
   await resolveActorNames(issues.flatMap((i) => i.returns || []));
   // Consumption entries (2026-12-17) carry their own Recorded By as well
   await resolveActorNames(issues.flatMap((i) => i.consumptions || []));
+  // Scrap entries (2026-12-17) — the issue row's expandable scraps section
+  await resolveActorNames(issues.flatMap((i) => i.scraps || []));
   return issues;
+}
+
+/** SCRAPS (2026-12-17): the virtual scrap location's register — each entry
+ *  resolves its item / location / sub-location / issue numbers LIVE from the
+ *  masters via the issue FK, plus its own Recorded By. */
+export async function fetchScrapsDirect(): Promise<ItemScrapEntry[]> {
+  return resolveActorNames(serverDb.getScraps());
 }
 
 /** SUB-LOCATIONS (2026-12-16): read straight from MySQL when configured
@@ -751,12 +760,14 @@ export async function fetchVehiclesDirect(): Promise<Vehicle[]> {
   if (!isMysqlConfigured()) {
     return resolveActorNames(serverDb.getVehicles());
   }
-  // Driver display name JOINs from the employees master — FK-only storage,
+  // Driver display names JOIN from the employees master — FK-only storage,
   // so renames/deactivation in Employees propagate to every vehicle display.
+  // TWO DRIVERS PER VEHICLE (2026-12-17): day (assigned_driver_id) + night.
   const rows = await executeMysqlQuery(`
-    SELECT v.*, e.name AS assigned_driver_name
+    SELECT v.*, e.name AS assigned_driver_name, e2.name AS night_driver_name
     FROM vehicles v
     LEFT JOIN employees e ON e.id = v.assigned_driver_id
+    LEFT JOIN employees e2 ON e2.id = v.night_driver_id
     ORDER BY v.registration_number ASC
   `);
   return resolveActorNames(rows.map((v: any) => ({
@@ -768,6 +779,9 @@ export async function fetchVehiclesDirect(): Promise<Vehicle[]> {
     status: (v.status as any) || 'available',
     currentDriverId: v.assigned_driver_id || v.currentDriverId || undefined,
     currentDriverName: v.assigned_driver_name || v.currentDriverName || undefined,
+    // NIGHT-SHIFT DRIVER (2026-12-17)
+    nightDriverId: v.night_driver_id || undefined,
+    nightDriverName: v.night_driver_name || undefined,
     insuranceExpiry: v.insurance_expiry_date || v.insuranceExpiry || undefined,
     insuranceMonthlyAmount: parseNum(v.insurance_monthly_amount) || undefined,
     fitnessExpiry: v.fitness_expiry_date || v.fitnessExpiry || undefined,
