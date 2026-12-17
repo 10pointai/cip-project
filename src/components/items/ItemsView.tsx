@@ -43,6 +43,7 @@ import {
   InventoryUnit,
   Party,
   Vehicle,
+  ItemSubLocation,
 } from '../../types';
 import { cloudStore as localDb } from '../../services/cloudStore';
 import { ItemFormModal } from './ItemFormModal';
@@ -58,6 +59,8 @@ interface ItemsViewProps {
   categories: ItemCategory[];
   units: ItemUnit[];
   locations: ItemLocation[];
+  /** Sub-locations (2026-12-16) — shown only in the Manage Locations modal */
+  subLocations?: ItemSubLocation[];
   settings: CompanySettings;
   stockAdjustments?: ItemStockAdjustment[];
   /** Trackable inventory (asset-type items' unit register) */
@@ -73,6 +76,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
   categories,
   units,
   locations,
+  subLocations = [],
   settings,
   stockAdjustments: propAdjustments,
   inventoryUnits = [],
@@ -1519,6 +1523,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
       {isLocationsOpen && (
         <LocationManagerModal
           locations={locations}
+          subLocations={subLocations}
           items={items}
           onClose={() => setIsLocationsOpen(false)}
         />

@@ -6,6 +6,8 @@ import {
   ItemCategory,
   ItemUnit,
   ItemLocation,
+  ItemSubLocation,
+  ItemIssue,
   ProductionBatchRun,
   BatchMix,
   InventoryUnit,
@@ -516,6 +518,53 @@ class ApiClient {
   public async deleteLocation(id: string): Promise<{ success: boolean }> {
     return this.request<{ success: boolean }>(`/locations/${id}`, {
       method: 'DELETE',
+    });
+  }
+
+  // Issues (2026-12-16) — move stock into sub-locations; edit + return, no delete
+  public async getIssues(): Promise<{ success: boolean; data: ItemIssue[] }> {
+    return this.request<{ success: boolean; data: ItemIssue[] }>('/issues');
+  }
+  public async createIssues(rows: Array<{ itemId: string; locationId: string; subLocationId: string; quantity: number; date: string; notes?: string }>): Promise<{ success: boolean; data: ItemIssue[] }> {
+    return this.request<{ success: boolean; data: ItemIssue[] }>('/issues', {
+      method: 'POST',
+      body: JSON.stringify({ rows }),
+    });
+  }
+  public async updateIssue(id: string, updates: { subLocationId?: string; date?: string; notes?: string }): Promise<{ success: boolean; data: ItemIssue }> {
+    return this.request<{ success: boolean; data: ItemIssue }>(`/issues/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+  }
+  public async returnIssue(id: string, data: { quantity: number; date: string; notes?: string }): Promise<{ success: boolean; data: ItemIssue }> {
+    return this.request<{ success: boolean; data: ItemIssue }>(`/issues/${id}/returns`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+  /** MARK CONSUMED (2026-12-17): issued stock used up — never returned. */
+  public async consumeIssue(id: string, data: { quantity: number; date: string; notes?: string }): Promise<{ success: boolean; data: ItemIssue }> {
+    return this.request<{ success: boolean; data: ItemIssue }>(`/issues/${id}/consume`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  // Sub-locations (2026-12-16) — add/edit only, no delete endpoint
+  public async getSubLocations(): Promise<{ success: boolean; data: ItemSubLocation[] }> {
+    return this.request<{ success: boolean; data: ItemSubLocation[] }>('/sub-locations');
+  }
+  public async createSubLocation(sub: { locationId: string; name: string; code?: string }): Promise<{ success: boolean; data: ItemSubLocation }> {
+    return this.request<{ success: boolean; data: ItemSubLocation }>('/sub-locations', {
+      method: 'POST',
+      body: JSON.stringify(sub),
+    });
+  }
+  public async updateSubLocation(id: string, updates: { name?: string; code?: string }): Promise<{ success: boolean; data: ItemSubLocation }> {
+    return this.request<{ success: boolean; data: ItemSubLocation }>(`/sub-locations/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
     });
   }
 

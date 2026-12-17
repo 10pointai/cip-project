@@ -27,8 +27,17 @@ import { RecordPaymentModal } from './RecordPaymentModal';
 import { useToast } from '../common/Toast';
 import { useAuth } from '../../context/AuthContext';
 
+/** Display name of a LOCATION party (2026-12-16): the party's name IS the
+ *  location's name (no prefix since 2026-12-16); this strip is a harmless
+ *  leftover-cleanup for records saved before the rename. */
+const formatLocationPartyName = (name: string) => name.replace(/^Internal\s+—\s+/i, '');
+
 interface PartiesViewProps {
   parties: Party[];
+  /** LOCATION TAB (2026-12-16): the internal (books-only) parties — one per
+   *  stockyard location, auto-managed by the server. Rendered in the module's
+   *  second tab with their transfer ledgers; never mixed into the directory. */
+  locationParties?: Party[];
   transactions: Transaction[];
   /** Relational sale/purchase masters feeding the statement ledger */
   sales?: Sale[];
@@ -50,6 +59,7 @@ interface PartiesViewProps {
 
 export function PartiesView({
   parties,
+  locationParties = [],
   transactions,
   sales,
   purchases,
@@ -74,6 +84,10 @@ export function PartiesView({
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedBalanceFilter, setSelectedBalanceFilter] = useState<string>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('table');
+
+  // MODULE TABS (2026-12-16): 'parties' = the directory the user created;
+  // 'locations' = the auto-managed internal location parties + their ledgers
+  const [directoryTab, setDirectoryTab] = useState<'parties' | 'locations'>('parties');
 
   // Modals & Active Party Screen state
   const [isPartyFormOpen, setIsPartyFormOpen] = useState(false);
@@ -111,6 +125,49 @@ export function PartiesView({
       return matchesSearch && matchesCategory && matchesBalance;
     });
   }, [parties, searchQuery, selectedCategory, selectedBalanceFilter]);
+
+  // LOCATION TAB data (2026-12-16, party split): a location party
+  // participates in transfers on BOTH sides — as the recipient (sales whose
+  // destination it is, receivable/Dr) and as the supplier (internal GRNs
+  // whose vendor party it is, payable/Cr). Its books deliberately stay OPEN:
+  // the running balance shows what each location has received vs. supplied.
+  const filteredLocationParties = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return locationParties
+      .filter((p) => p.isActive !== false)
+      .filter((p) => !q || p.name.toLowerCase().includes(q))
+      .map((p) => {
+        const inbound = (sales || []).filter(
+          (s) => s.soldToLocationId === p.internalLocationId && s.status !== 'cancelled'
+        );
+        const outboundGrns = (purchases || []).filter(
+          (pu) => (pu as any).isInternal && pu.partyId === p.id && (pu as any).sourceSaleId && pu.status !== 'cancelled'
+        );
+        const stageTotal = (stages: Array<{ totalAmount?: number }>) => {
+          const st = stages.length ? stages[stages.length - 1] : undefined;
+          return Number(st?.totalAmount) || 0;
+        };
+        return {
+          party: p,
+          transferCount: inbound.length + outboundGrns.length,
+          transferValue:
+            inbound.reduce((sum, s) => sum + stageTotal(s.stages || []), 0) +
+            outboundGrns.reduce((sum, pu) => sum + stageTotal(pu.stages || []), 0),
+          inboundCount: inbound.length,
+          outboundCount: outboundGrns.length,
+        };
+      });
+  }, [locationParties, sales, purchases, searchQuery]);
+
+  // KPI totals of the LOCATION tab (informational — balances net to ~zero)
+  const locationStats = useMemo(() => {
+    const rows = filteredLocationParties;
+    return {
+      count: rows.length,
+      transferValue: rows.reduce((sum, r) => sum + r.transferValue, 0),
+      transferCount: rows.reduce((sum, r) => sum + r.transferCount, 0),
+    };
+  }, [filteredLocationParties]);
 
   // Key KPI totals
   const totalReceivables = useMemo(() => {
@@ -168,7 +225,11 @@ export function PartiesView({
   };
 
   // If a specific party is selected, render the dedicated full detail screen
-  const selectedParty = parties.find((p) => p.id === selectedPartyId);
+  // (the lookup spans BOTH tabs — a location party's ledger uses the same
+  // statement machinery)
+  const selectedParty =
+    parties.find((p) => p.id === selectedPartyId) ||
+    locationParties.find((p) => p.id === selectedPartyId);
   if (selectedParty) {
     return (
       <div className="space-y-6">
@@ -261,8 +322,37 @@ export function PartiesView({
 
   return (
     <div className="space-y-6">
+      {/* MODULE TABS (2026-12-16): Parties (created by the user) | Locations
+          (the internal location parties + their transfer ledgers) */}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setDirectoryTab('parties')}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-full text-xs font-bold transition-all ${
+            directoryTab === 'parties'
+              ? 'bg-[var(--color-primary)] text-white shadow-xs'
+              : 'bg-[var(--color-surface-container-low)] text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)]'
+          }`}
+        >
+          <Building2 className="w-4 h-4" />
+          <span>Parties ({parties.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setDirectoryTab('locations')}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-full text-xs font-bold transition-all ${
+            directoryTab === 'locations'
+              ? 'bg-[var(--color-primary)] text-white shadow-xs'
+              : 'bg-[var(--color-surface-container-low)] text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)]'
+          }`}
+        >
+          <MapPin className="w-4 h-4" />
+          <span>Locations ({locationParties.filter((p) => p.isActive !== false).length})</span>
+        </button>
+      </div>
+
       {/* Summary KPI Cards - Rendered only when user has financial metrics permission */}
-      {canViewFinancialMetrics && (
+      {directoryTab === 'parties' && canViewFinancialMetrics && (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="p-5 bg-[var(--color-primary-container)] border border-[var(--color-primary)]/20 rounded-[24px] shadow-2xs space-y-2 relative overflow-hidden">
             <div className="flex items-center justify-between">
@@ -322,14 +412,16 @@ export function PartiesView({
 
           {/* View Toggle & Actions */}
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              onClick={handleExportCSV}
-              className="flex items-center gap-1.5 px-3.5 py-2 bg-[var(--color-surface-container-lowest)] border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] text-[var(--color-on-surface-variant)] font-semibold text-xs rounded-full shadow-2xs transition-colors"
-            >
-              <Download className="w-3.5 h-3.5 text-[var(--color-outline)]" />
-              <span className="hidden sm:inline">Export CSV</span>
-            </button>
-            {canRecordPayments && (
+            {directoryTab === 'parties' && (
+              <button
+                onClick={handleExportCSV}
+                className="flex items-center gap-1.5 px-3.5 py-2 bg-[var(--color-surface-container-lowest)] border border-[var(--color-outline-variant)] hover:bg-[var(--color-surface-container)] text-[var(--color-on-surface-variant)] font-semibold text-xs rounded-full shadow-2xs transition-colors"
+              >
+                <Download className="w-3.5 h-3.5 text-[var(--color-outline)]" />
+                <span className="hidden sm:inline">Export CSV</span>
+              </button>
+            )}
+            {directoryTab === 'parties' && canRecordPayments && (
               <button
                 onClick={() => setPaymentModalState({ isOpen: true, type: 'payment_in' })}
                 className="flex items-center gap-1.5 px-3.5 py-2 bg-[var(--color-primary-container)] hover:opacity-90 text-[var(--color-on-primary-container)] border border-[var(--color-primary)]/20 font-semibold text-xs rounded-full shadow-2xs transition-all hover:scale-[1.01] active:scale-[0.99]"
@@ -339,7 +431,7 @@ export function PartiesView({
                 <span className="sm:hidden">Payment</span>
               </button>
             )}
-            {canManageParties && (
+            {directoryTab === 'parties' && canManageParties && (
               <>
                 <button
                   onClick={() => {
@@ -358,6 +450,7 @@ export function PartiesView({
         </div>
 
         {/* Filter Pills */}
+        {directoryTab === 'parties' && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--color-outline-variant)] text-xs">
           {/* Category and Balance Dropdowns */}
           <div className="flex items-center gap-2 flex-wrap">
@@ -386,10 +479,127 @@ export function PartiesView({
             </select>
           </div>
         </div>
+        )}
       </div>
 
-      {/* Parties List Display */}
-      {filteredParties.length === 0 ? (
+      {/* LOCATION PARTIES (2026-12-16, second module tab): every stockyard
+          location carries its own party — click one to walk its transfer
+          ledger: a sale TO the location books the receivable (Dr) on it and
+          the auto-issued GRN of the transfer books the payable (Cr) on the
+          SOURCE location's party. Balances stay open on purpose — they show
+          what each location has received vs. supplied. These rows are
+          auto-managed by the server: no manual create/edit/payment. */}
+      {directoryTab === 'locations' && (
+        filteredLocationParties.length === 0 ? (
+          <div className="bg-[var(--color-surface-container-lowest)] rounded-[28px] border border-[var(--color-outline-variant)] p-12 text-center">
+            <div className="w-12 h-12 rounded-2xl bg-[var(--color-secondary-container)] text-[var(--color-on-secondary-container)] flex items-center justify-center mx-auto mb-3">
+              <MapPin className="w-6 h-6" />
+            </div>
+            <h3 className="text-base font-bold text-[var(--color-on-surface)]">
+              {locationParties.length === 0 ? 'No location parties yet' : 'No locations match your search'}
+            </h3>
+            <p className="text-xs text-[var(--color-on-surface-variant)] max-w-md mx-auto mt-1">
+              {locationParties.length === 0
+                ? 'Location parties are created automatically for every stockyard location. Record a sale to a location in the Sales module and its ledger appears here.'
+                : 'Try a different location name.'}
+            </p>
+          </div>
+        ) : (
+          <>
+            {/* Tab stats strip */}
+            {canViewFinancialMetrics && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="p-4 bg-[var(--color-secondary-container)] border border-[var(--color-secondary)]/20 rounded-[20px] shadow-2xs">
+                  <p className="text-[10px] font-black text-[var(--color-on-secondary-container)]/80 uppercase tracking-wider">Location Parties</p>
+                  <p className="text-xl font-extrabold text-[var(--color-on-secondary-container)]">{locationStats.count}</p>
+                </div>
+                <div className="p-4 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-[20px] shadow-2xs">
+                  <p className="text-[10px] font-black text-[var(--color-on-surface-variant)] uppercase tracking-wider">Recorded Transfers</p>
+                  <p className="text-xl font-extrabold text-[var(--color-on-surface)]">{locationStats.transferCount}</p>
+                </div>
+                <div className="p-4 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-[20px] shadow-2xs">
+                  <p className="text-[10px] font-black text-[var(--color-on-surface-variant)] uppercase tracking-wider">Transferred Value (Docs)</p>
+                  <p className="text-xl font-extrabold text-[var(--color-on-surface)]">{formatCurrency(locationStats.transferValue, settings.currency.symbol)}</p>
+                </div>
+              </div>
+            )}
+            <div className="bg-[var(--color-surface-container-lowest)] rounded-[28px] border border-[var(--color-outline-variant)] overflow-hidden shadow-2xs">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-[var(--color-surface-container)] border-b border-[var(--color-outline-variant)] text-[var(--color-on-surface-variant)] font-semibold uppercase tracking-wider text-[11px]">
+                      <th className="py-3 px-4">Location</th>
+                      <th className="py-3 px-3 text-center">Transfers</th>
+                      <th className="py-3 px-3 text-right">Transferred Value</th>
+                      <th className="py-3 px-3 text-right">Ledger Balance</th>
+                      <th className="py-3 px-3">Last Active</th>
+                      <th className="py-3 px-4 text-center">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--color-outline-variant)]">
+                    {filteredLocationParties.map(({ party, transferCount, transferValue, inboundCount, outboundCount }) => {
+                      const lastTransfer = (sales || [])
+                        .filter((s) => s.soldToLocationId === party.internalLocationId && s.status !== 'cancelled')
+                        .map((s) => s.date)
+                        .sort()
+                        .reverse()[0];
+                      const isDr = Number(party.currentBalance) > 0;
+                      const isCr = Number(party.currentBalance) < 0;
+                      return (
+                        <tr
+                          key={party.id}
+                          className="hover:bg-[var(--color-surface-container)]/50 transition-colors cursor-pointer"
+                          onClick={() => setSelectedPartyId(party.id)}
+                        >
+                          <td className="py-3.5 px-4">
+                            <div className="flex items-center gap-2.5">
+                              <div className="w-9 h-9 rounded-xl bg-[var(--color-secondary-container)] text-[var(--color-on-secondary-container)] flex items-center justify-center shrink-0">
+                                <MapPin className="w-4 h-4" />
+                              </div>
+                              <div>
+                                <div className="font-bold text-[var(--color-on-surface)] hover:text-[var(--color-primary)]">
+                                  {formatLocationPartyName(party.name)}
+                                </div>
+                                <div className="text-[11px] text-[var(--color-on-surface-variant)]">
+                                  {inboundCount} received · {outboundCount} supplied
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-3 text-center font-bold text-[var(--color-on-surface)]">
+                            {transferCount}
+                          </td>
+                          <td className="py-3.5 px-3 text-right font-mono font-medium text-[var(--color-on-surface)]">
+                            {formatCurrency(transferValue, settings.currency.symbol)}
+                          </td>
+                          <td className={`py-3.5 px-3 text-right font-mono font-bold text-sm ${isDr ? 'text-[var(--color-success)]' : isCr ? 'text-[var(--color-error)]' : 'text-[var(--color-on-surface-variant)]'}`}>
+                            {formatCurrency(Math.abs(Number(party.currentBalance) || 0), settings.currency.symbol)}{' '}
+                            <span className="text-[10px] uppercase">{isDr ? 'Dr' : isCr ? 'Cr' : ''}</span>
+                          </td>
+                          <td className="py-3.5 px-3 text-[11px] text-[var(--color-on-surface-variant)] font-medium">
+                            {lastTransfer || '—'}
+                          </td>
+                          <td className="py-3.5 px-4 text-center">
+                            <button
+                              onClick={(e) => { e.stopPropagation(); setSelectedPartyId(party.id); }}
+                              className="px-3 py-1 bg-[var(--color-secondary-container)] hover:opacity-90 text-[var(--color-on-secondary-container)] font-semibold rounded-full text-xs transition-colors"
+                            >
+                              View Ledger
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </>
+        )
+      )}
+
+      {/* Parties List Display (first module tab) */}
+      {directoryTab === 'parties' && (filteredParties.length === 0 ? (
         <div className="bg-[var(--color-surface-container-lowest)] rounded-[28px] border border-[var(--color-outline-variant)] p-12 text-center">
           <div className="w-12 h-12 rounded-2xl bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)] flex items-center justify-center mx-auto mb-3">
             <Building2 className="w-6 h-6" />
@@ -644,7 +854,7 @@ export function PartiesView({
             </table>
           </div>
         </div>
-      )}
+      ))}
 
       {/* Modals */}
       {isBulkEntryOpen && (

@@ -107,6 +107,12 @@ function mapPartyRow(p: any): Party {
     currentBalance: parseNum(p.current_balance),
     notes: p.notes || undefined,
     isActive: Boolean(p.is_active),
+    // INTERNAL LOCATION PARTY (2026-12-15): the flag + its location FK must
+    // reach the API — the client (App.tsx businessParties) filters these out
+    // of the directory and every business picker (they exist only to face the
+    // books in sale-to-location transfers)
+    isInternal: Boolean(p.is_internal),
+    internalLocationId: p.internal_location_id || undefined,
     createdAt: p.created_at,
     updatedAt: p.updated_at,
     // DONE-BY AUDIT (2026-11-21): ids from the row; display names are filled

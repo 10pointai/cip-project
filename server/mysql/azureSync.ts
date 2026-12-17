@@ -9,6 +9,10 @@ import {
   ItemCategory,
   ItemUnit,
   ItemLocation,
+  ItemSubLocation,
+  ItemIssue,
+  ItemIssueReturn,
+  ItemIssueConsumption,
   ProductionBatchRun,
   BatchMix,
   BatchMixIngredient,
@@ -173,6 +177,9 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         currentBalance: parseNum(p.current_balance),
         notes: p.notes || undefined,
         isActive: Boolean(p.is_active),
+        // INTERNAL LOCATION PARTY (2026-12-15): the flag + its location FK
+        isInternal: Boolean(p.is_internal),
+        internalLocationId: p.internal_location_id || undefined,
         createdAt: p.created_at,
         updatedAt: p.updated_at,
         // DONE-BY AUDIT (2026-11-21)
@@ -290,7 +297,10 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
                  loc.name AS location_display,
                  veh.registration_number AS vehicle_display,
                  u.full_name AS created_by_name,
-                 u.username AS created_by_username
+                 u.username AS created_by_username,
+                 -- ISSUES (2026-12-16): the movement's source is the
+                 -- SUB-LOCATION the stock moved to/from (via the issue doc).
+                 sub.name AS subloc_display
           FROM stock_movements sm
           LEFT JOIN parties p ON p.id = sm.party_id
           LEFT JOIN item_locations loc ON loc.id = sm.location_id
@@ -302,6 +312,9 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
           -- traces to), joined live so a plate correction propagates.
           LEFT JOIN vehicle_expense_entries vxe ON vxe.id = sm.reference_id AND sm.reference_type = 'vehicle_expense'
           LEFT JOIN vehicles veh ON veh.id = vxe.vehicle_id
+          -- Sub-location issues: source resolved live through the issue row (§2).
+          LEFT JOIN item_issues iss ON iss.id = sm.reference_id AND sm.reference_type = 'item_issue'
+          LEFT JOIN item_sub_locations sub ON sub.id = iss.sub_location_id
           ORDER BY sm.movement_date DESC, sm.created_at DESC
         `);
         const movsByItem = new Map<string, StockMovementLog[]>();
@@ -322,7 +335,7 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             valuationRateAfter: m.valuation_rate_after !== null && m.valuation_rate_after !== undefined ? parseNum(m.valuation_rate_after) : undefined,
             referenceNumber: m.reference_number || undefined,
             referenceId: m.reference_id || undefined,
-            sourcePartyOrBatch: m.party_display || m.vehicle_display || undefined,
+            sourcePartyOrBatch: m.party_display || m.vehicle_display || m.subloc_display || undefined,
             notes: m.notes || undefined,
             referenceType: m.reference_type || undefined,
             // DONE-BY AUDIT (2026-11-27): FK only — the sandbox hydrator
@@ -342,7 +355,7 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             quantity: parseNum(m.quantity),
             balanceAfter: m.balance_after !== null && m.balance_after !== undefined ? parseNum(m.balance_after) : 0,
             referenceNumber: m.reference_number || undefined,
-            sourcePartyOrBatch: m.party_display || m.vehicle_display || undefined,
+            sourcePartyOrBatch: m.party_display || m.vehicle_display || m.subloc_display || undefined,
             notes: m.notes || undefined,
             createdById: m.created_by_id || undefined,
             createdByName: m.created_by_name || m.created_by_username || undefined,
@@ -440,6 +453,59 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         createdById: l.created_by_id || undefined,
         updatedById: l.updated_by_id || undefined,
       }));
+
+      // 6a. SUB-LOCATIONS (2026-12-16) — one-level subdivisions of a location
+      // (own table; never joined into the location lists). A missing table
+      // (migration not yet run) must not break the whole hydration.
+      let subLocations: ItemSubLocation[] = [];
+      try {
+        const [subLocRows]: [any[], any] = await conn.query('SELECT * FROM item_sub_locations ORDER BY name ASC');
+        subLocations = subLocRows.map((r) => mapSubLocationRow(r));
+      } catch (subLocErr: any) {
+        console.warn('[Azure MySQL] item_sub_locations load skipped:', subLocErr.message);
+      }
+
+      // 6a-2. ISSUES (2026-12-16) — stock moved into sub-locations (FK rows).
+      let issues: ItemIssue[] = [];
+      try {
+        const [issueRows]: [any[], any] = await conn.query('SELECT * FROM item_issues ORDER BY created_at DESC');
+        issues = issueRows.map((r) => mapIssueRow(r));
+      } catch (issueErr: any) {
+        console.warn('[Azure MySQL] item_issues load skipped:', issueErr.message);
+      }
+      let issueReturns: ItemIssueReturn[] = [];
+      try {
+        const [retRows]: [any[], any] = await conn.query('SELECT * FROM item_issue_returns ORDER BY created_at ASC');
+        issueReturns = retRows.map((r) => ({
+          id: r.id,
+          returnNumber: r.return_number,
+          issueId: r.issue_id,
+          quantity: Number(r.quantity) || 0,
+          date: r.date,
+          notes: r.notes || undefined,
+          createdAt: r.created_at,
+          createdById: r.created_by_id || undefined,
+        }));
+      } catch (retErr: any) {
+        console.warn('[Azure MySQL] item_issue_returns load skipped:', retErr.message);
+      }
+      // ISSUE CONSUMPTIONS (2026-12-17): used-up issued stock (books-only).
+      let issueConsumptions: ItemIssueConsumption[] = [];
+      try {
+        const [conRows]: [any[], any] = await conn.query('SELECT * FROM item_issue_consumptions ORDER BY created_at ASC');
+        issueConsumptions = conRows.map((r) => ({
+          id: r.id,
+          consumptionNumber: r.consumption_number,
+          issueId: r.issue_id,
+          quantity: Number(r.quantity) || 0,
+          date: r.date,
+          notes: r.notes || undefined,
+          createdAt: r.created_at,
+          createdById: r.created_by_id || undefined,
+        }));
+      } catch (conErr: any) {
+        console.warn('[Azure MySQL] item_issue_consumptions load skipped:', conErr.message);
+      }
 
       // 6b. TRACKABLE INVENTORY — unit register + lifecycle log. FK-only rows;
       // every display (item name, storage location, vehicle number, supplier,
@@ -646,11 +712,13 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         // --- SALES ---
         const [saleMasterRows]: [any[], any] = await conn.query(
           `SELECT so.*, p.name AS party_display,
+                  sloc.name AS sold_location_display,
                   acc.name AS settlement_account_display,
                   iv.voucher_number AS invoice_voucher_display,
                   sv.voucher_number AS settlement_voucher_display
            FROM sales_orders so
            LEFT JOIN parties p ON p.id = so.party_id
+           LEFT JOIN item_locations sloc ON sloc.id = so.sold_to_location_id
            LEFT JOIN cash_bank_accounts acc ON acc.id = so.settlement_account_id
            LEFT JOIN transactions iv ON iv.id = so.invoice_voucher_id
            LEFT JOIN transactions sv ON sv.id = so.settlement_voucher_id
@@ -748,6 +816,10 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             saleNumber: so.sale_number,
             partyId: so.party_id,
             partyName: so.party_display || undefined, // live view (§2)
+            // SALE TO A LOCATION (2026-12-15): transfer FKs + live location name
+            soldToLocationId: so.sold_to_location_id || undefined,
+            soldToLocationName: so.sold_location_display || undefined, // live view (§2)
+            internalPurchaseId: so.internal_purchase_id || undefined,
             date: so.date,
             status: so.status || 'pending',
             notes: so.notes || undefined,
@@ -888,11 +960,13 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         // --- PURCHASES ---
         const [purMasterRows]: [any[], any] = await conn.query(
           `SELECT po.*, p.name AS party_display,
+                  sso.sale_number AS source_sale_display,
                   acc.name AS settlement_account_display,
                   iv.voucher_number AS invoice_voucher_display,
                   sv.voucher_number AS settlement_voucher_display
            FROM purchase_orders po
            LEFT JOIN parties p ON p.id = po.party_id
+           LEFT JOIN sales_orders sso ON sso.id = po.source_sale_id
            LEFT JOIN cash_bank_accounts acc ON acc.id = po.settlement_account_id
            LEFT JOIN transactions iv ON iv.id = po.invoice_voucher_id
            LEFT JOIN transactions sv ON sv.id = po.settlement_voucher_id
@@ -980,6 +1054,10 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
           purchaseNumber: po.purchase_number,
           partyId: po.party_id || undefined,
           partyName: po.party_display || undefined, // live view (§2)
+          // INTERNAL TRANSFER GRN (2026-12-15): flag + the sale that auto-issued it
+          isInternal: Boolean(po.is_internal),
+          sourceSaleId: po.source_sale_id || undefined,
+          sourceSaleNumber: po.source_sale_display || undefined, // live view (§2)
           date: po.date,
           status: po.status || 'pending',
           notes: po.notes || undefined,
@@ -1538,6 +1616,10 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         categories,
         units,
         locations,
+        subLocations,
+        issues,
+        issueReturns,
+        issueConsumptions,
         productionBatches,
         batchMixes,
         inventoryUnits,
@@ -1593,8 +1675,10 @@ export async function liveSyncParty(party: Party, isDelete = false) {
       await pool.query('DELETE FROM parties WHERE id = ?', [party.id]);
     } else {
       await pool.query(
-        `REPLACE INTO parties (id, name, trade_name, type, category, gstin, pan, contact_person, phone, email, address, payment_terms_days, credit_limit, opening_balance, opening_balance_type, current_balance, notes, is_active, created_by_id, updated_by_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        // INTERNAL LOCATION PARTY (2026-12-15): the flag + its location FK ride
+        // the row (§2 — the location's display name JOINs at read time)
+        `REPLACE INTO parties (id, name, trade_name, type, category, gstin, pan, contact_person, phone, email, address, payment_terms_days, credit_limit, opening_balance, opening_balance_type, current_balance, notes, is_internal, internal_location_id, is_active, created_by_id, updated_by_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           party.id,
           party.name,
@@ -1613,6 +1697,8 @@ export async function liveSyncParty(party: Party, isDelete = false) {
           party.openingBalanceType || 'to_receive',
           party.currentBalance || 0,
           party.notes || null,
+          (party as any).isInternal ? 1 : 0,
+          (party as any).internalLocationId || null,
           party.isActive ? 1 : 0,
           (party as any).createdById || null,
           (party as any).updatedById || null,
@@ -1842,8 +1928,8 @@ export async function liveSyncSale(sale: Sale, isDelete = false) {
   try {
     await pool.query(
       // DONE-BY AUDIT (2026-11-21): actor ids ride the row (§2 — names at read).
-      `REPLACE INTO sales_orders (id, sale_number, party_id, date, status, notes, vehicle_id, site_address, distance_km, weight_tonnes, vehicle_no, driver_name, transport_charges, freight_rate_per_tonne, freight_gst_rate, inventory_applied, cash_applied, is_invoiced, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, created_by_id, updated_by_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `REPLACE INTO sales_orders (id, sale_number, party_id, date, status, notes, vehicle_id, site_address, distance_km, weight_tonnes, vehicle_no, driver_name, transport_charges, freight_rate_per_tonne, freight_gst_rate, inventory_applied, cash_applied, is_invoiced, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, sold_to_location_id, internal_purchase_id, created_by_id, updated_by_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sale.id,
         sale.saleNumber,
@@ -1870,6 +1956,8 @@ export async function liveSyncSale(sale: Sale, isDelete = false) {
         sale.settlementVoucherId || null,
         sale.settledAmount !== undefined && sale.settledAmount !== null ? sale.settledAmount : null,
         sale.settledDate || null,
+        (sale as any).soldToLocationId || null,
+        (sale as any).internalPurchaseId || null,
         (sale as any).createdById || null,
         (sale as any).updatedById || null,
         sale.createdAt || new Date().toISOString(),
@@ -2069,8 +2157,8 @@ export async function liveSyncPurchase(purchase: Purchase, isDelete = false) {
   try {
     await pool.query(
       // DONE-BY AUDIT (2026-11-21): actor ids ride the row (§2 — names at read).
-      `REPLACE INTO purchase_orders (id, purchase_number, party_id, date, status, notes, inventory_applied, cash_applied, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, created_by_id, updated_by_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `REPLACE INTO purchase_orders (id, purchase_number, party_id, date, status, notes, inventory_applied, cash_applied, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, is_internal, source_sale_id, created_by_id, updated_by_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         purchase.id,
         purchase.purchaseNumber,
@@ -2087,6 +2175,8 @@ export async function liveSyncPurchase(purchase: Purchase, isDelete = false) {
         purchase.settlementVoucherId || null,
         purchase.settledAmount !== undefined && purchase.settledAmount !== null ? purchase.settledAmount : null,
         purchase.settledDate || null,
+        (purchase as any).isInternal ? 1 : 0,
+        (purchase as any).sourceSaleId || null,
         (purchase as any).createdById || null,
         (purchase as any).updatedById || null,
         purchase.createdAt || new Date().toISOString(),
@@ -3095,6 +3185,97 @@ export async function liveSyncLocation(loc: ItemLocation, isDelete = false) {
     }
   } catch (e: any) {
     console.error('[Azure MySQL LiveSync] Failed to sync location:', e.message);
+  }
+}
+
+/** item_sub_locations row → ItemSubLocation (shared by the hydration and
+ *  the MySQL-aware fetch in operationsService). */
+export function mapSubLocationRow(r: any): ItemSubLocation {
+  return {
+    id: r.id,
+    locationId: r.location_id,
+    name: r.name,
+    code: r.code || undefined,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at || undefined,
+    createdById: r.created_by_id || undefined,
+    updatedById: r.updated_by_id || undefined,
+  };
+}
+
+/** SUB-LOCATIONS (2026-12-16): FK + own fields only (§2). No delete path —
+ *  sub-locations are add/edit only (user decision). */
+export async function liveSyncSubLocation(sub: ItemSubLocation) {
+  const pool = getMysqlPool();
+  if (!pool) return;
+  try {
+    await pool.query(
+      `REPLACE INTO item_sub_locations (id, location_id, name, code, created_by_id, updated_by_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [sub.id, sub.locationId, sub.name, sub.code || null, sub.createdById || null, sub.updatedById || null, sub.createdAt || new Date().toISOString(), sub.updatedAt || null]
+    );
+  } catch (e: any) {
+    console.error('[Azure MySQL LiveSync] Failed to sync sub-location:', e.message);
+  }
+}
+
+/** item_issues row → ItemIssue (FK fields only; names hydrate at read). */
+export function mapIssueRow(r: any): ItemIssue {
+  return {
+    id: r.id,
+    issueNumber: r.issue_number,
+    itemId: r.item_id,
+    locationId: r.location_id,
+    subLocationId: r.sub_location_id,
+    quantity: Number(r.quantity) || 0,
+    date: r.date,
+    notes: r.notes || undefined,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at || undefined,
+    createdById: r.created_by_id || undefined,
+    updatedById: r.updated_by_id || undefined,
+  };
+}
+
+/** ISSUES (2026-12-16): FK + own fields only (§2). Never deleted. */
+export async function liveSyncIssue(issue: ItemIssue) {
+  const pool = getMysqlPool();
+  if (!pool) return;
+  try {
+    await pool.query(
+      `REPLACE INTO item_issues (id, issue_number, item_id, location_id, sub_location_id, quantity, date, notes, created_by_id, updated_by_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [issue.id, issue.issueNumber, issue.itemId, issue.locationId, issue.subLocationId, Number(issue.quantity) || 0, issue.date, issue.notes || null, issue.createdById || null, issue.updatedById || null, issue.createdAt || new Date().toISOString(), issue.updatedAt || null]
+    );
+  } catch (e: any) {
+    console.error('[Azure MySQL LiveSync] Failed to sync issue:', e.message);
+  }
+}
+
+/** ISSUE RETURNS (2026-12-16): append-only rows (FK issue_id). */
+export async function liveSyncIssueReturn(ret: ItemIssueReturn) {
+  const pool = getMysqlPool();
+  if (!pool) return;
+  try {
+    await pool.query(
+      `REPLACE INTO item_issue_returns (id, return_number, issue_id, quantity, date, notes, created_by_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [ret.id, ret.returnNumber, ret.issueId, Number(ret.quantity) || 0, ret.date, ret.notes || null, ret.createdById || null, ret.createdAt || new Date().toISOString()]
+    );
+  } catch (e: any) {
+    console.error('[Azure MySQL LiveSync] Failed to sync issue return:', e.message);
+  }
+}
+
+/** ISSUE CONSUMPTIONS (2026-12-17): append-only rows (FK issue_id) — the
+ *  books-only record of issued stock marked used up (never returned). */
+export async function liveSyncIssueConsumption(con: ItemIssueConsumption) {
+  const pool = getMysqlPool();
+  if (!pool) return;
+  try {
+    await pool.query(
+      `REPLACE INTO item_issue_consumptions (id, consumption_number, issue_id, quantity, date, notes, created_by_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [con.id, con.consumptionNumber, con.issueId, Number(con.quantity) || 0, con.date, con.notes || null, con.createdById || null, con.createdAt || new Date().toISOString()]
+    );
+  } catch (e: any) {
+    console.error('[Azure MySQL LiveSync] Failed to sync issue consumption:', e.message);
   }
 }
 

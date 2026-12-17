@@ -1,10 +1,10 @@
 import { executeMysqlQuery, executeMysqlOne } from './queryClient';
 import { isMysqlConfigured } from './connection';
 import { resolveActorNames } from './financeService';
-import { Item, ItemAttributeKey, ItemCategory, ItemUnit, ItemLocation, ProductionBatchRun, BatchMix, Vehicle, Driver, TripSlip, VehicleExpenseEntry, ItemStockAdjustment, StockMovementLog, Sale, Purchase, SaleInvoice, InventoryUnit, InventoryUnitEvent, InventoryUnitStatus, InventoryUnitEventType } from '../../src/types';
+import { Item, ItemAttributeKey, ItemCategory, ItemUnit, ItemLocation, ItemSubLocation, ItemIssue, ProductionBatchRun, BatchMix, Vehicle, Driver, TripSlip, VehicleExpenseEntry, ItemStockAdjustment, StockMovementLog, Sale, Purchase, SaleInvoice, InventoryUnit, InventoryUnitEvent, InventoryUnitStatus, InventoryUnitEventType } from '../../src/types';
 import { serverDb } from '../db';
 import { computeItemValuation } from '../inventoryValuation';
-import { resolveUnitIdByCode, liveSyncTripSlip } from './azureSync';
+import { resolveUnitIdByCode, liveSyncTripSlip, mapSubLocationRow } from './azureSync';
 
 function parseJsonField<T>(field: any, fallback: T): T {
   if (!field) return fallback;
@@ -126,10 +126,11 @@ async function attachMovementsToItems(items: Item[]): Promise<Item[]> {
       `SELECT sm.*, p.name AS party_display,
               loc.name AS location_display,
               veh.registration_number AS vehicle_display,
-              -- DONE-BY AUDIT (2026-11-27): ledger actor lives only as a FK;
-              -- the name is a live view of the users master.
               u.full_name AS created_by_name,
-              u.username AS created_by_username
+              u.username AS created_by_username,
+              -- ISSUES (2026-12-16): the movement's source is the SUB-LOCATION
+              -- the stock moved to/from (via the item_issues doc it traces to).
+              sub.name AS subloc_display
        FROM stock_movements sm
        LEFT JOIN parties p ON p.id = sm.party_id
        LEFT JOIN item_locations loc ON loc.id = sm.location_id
@@ -138,6 +139,9 @@ async function attachMovementsToItems(items: Item[]): Promise<Item[]> {
        -- resolved through the vehicle_expense_entries doc it traces to).
        LEFT JOIN vehicle_expense_entries vxe ON vxe.id = sm.reference_id AND sm.reference_type = 'vehicle_expense'
        LEFT JOIN vehicles veh ON veh.id = vxe.vehicle_id
+       -- Sub-location issues: source resolved live through the issue row (§2).
+       LEFT JOIN item_issues iss ON iss.id = sm.reference_id AND sm.reference_type = 'item_issue'
+       LEFT JOIN item_sub_locations sub ON sub.id = iss.sub_location_id
 
        WHERE sm.item_id IN (${placeholders})
        ORDER BY sm.movement_date DESC, sm.created_at DESC`,
@@ -178,7 +182,7 @@ async function attachMovementsToItems(items: Item[]): Promise<Item[]> {
         referenceNumber: m.reference_number || undefined,
         locationId: m.location_id || undefined,
         locationName: m.location_display || undefined,
-        sourcePartyOrBatch: m.party_display || m.vehicle_display || undefined,
+        sourcePartyOrBatch: m.party_display || m.vehicle_display || m.subloc_display || undefined,
         notes: m.notes || undefined,
         createdById: m.created_by_id || undefined,
         createdByName: m.created_by_name || m.created_by_username || undefined,
@@ -281,6 +285,28 @@ export async function fetchUnitsDirect(): Promise<ItemUnit[]> {
     createdById: r.created_by_id || undefined,
     updatedById: r.updated_by_id || undefined,
   })));
+}
+
+/** ISSUES (2026-12-16): served from the hydrated working copy (item /
+ *  location / sub-location names resolve live from the masters, §2 — same
+ *  read path as sales), recorded-by names resolved from the users master. */
+export async function fetchIssuesDirect(): Promise<ItemIssue[]> {
+  const issues = await resolveActorNames(serverDb.getIssues());
+  // Returns listed under each issue carry their own Recorded By
+  await resolveActorNames(issues.flatMap((i) => i.returns || []));
+  // Consumption entries (2026-12-17) carry their own Recorded By as well
+  await resolveActorNames(issues.flatMap((i) => i.consumptions || []));
+  return issues;
+}
+
+/** SUB-LOCATIONS (2026-12-16): read straight from MySQL when configured
+ *  (sandbox otherwise). Consumed ONLY by the Manage Locations screen. */
+export async function fetchSubLocationsDirect(): Promise<ItemSubLocation[]> {
+  if (!isMysqlConfigured()) {
+    return resolveActorNames(serverDb.getSubLocations());
+  }
+  const rows = await executeMysqlQuery('SELECT * FROM item_sub_locations ORDER BY name ASC');
+  return resolveActorNames(rows.map((r: any) => mapSubLocationRow(r)));
 }
 
 export async function fetchLocationsDirect(): Promise<ItemLocation[]> {

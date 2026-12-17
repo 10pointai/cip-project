@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useDatabase } from './hooks/useDatabase';
 import { Sidebar, NavigationTab } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
@@ -24,6 +24,7 @@ import { AccessDeniedView } from './components/common/AccessDeniedView';
 import { PartyFormModal } from './components/parties/PartyFormModal';
 import { RecordPaymentModal } from './components/parties/RecordPaymentModal';
 import { CreateSaleInvoiceModal } from './components/orders/CreateSaleInvoiceModal';
+import { IssuesView } from './components/issues/IssuesView';
 import { TransactionFormModal } from './components/parties/TransactionFormModal';
 import { PartyDetailModal } from './components/parties/PartyDetailModal';
 import { BackendStatusModal } from './components/common/BackendStatusModal';
@@ -42,6 +43,8 @@ function AppContent() {
     categories,
     units,
     locations,
+    subLocations,
+    issues,
     productionBatches,
     batchMixes,
     inventoryUnits,
@@ -68,6 +71,14 @@ function AppContent() {
   } = useDatabase();
   const { showToast } = useToast();
   const { currentUser, isAuthenticated, isLoading: isAuthLoading, logout, hasPermission } = useAuth();
+
+  // INTERNAL LOCATION PARTIES (2026-12-15): the one auto-created party per
+  // stock location (category 'Internal Location') exists to face the books in
+  // sale-to-location transfers and their auto GRNs — hidden from the business
+  // pickers (businessParties) and rendered in the Parties module's dedicated
+  // LOCATIONS tab with their transfer ledgers.
+  const businessParties = useMemo(() => parties.filter((p) => !p.isInternal), [parties]);
+  const locationParties = useMemo(() => parties.filter((p) => p.isInternal), [parties]);
 
   const [activeTab, setActiveTab] = useState<NavigationTab>('dashboard');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -148,6 +159,7 @@ function AppContent() {
       case 'parties': return hasPermission('manage_parties') || hasPermission('record_payments');
       case 'cash-bank': return hasPermission('manage_cash_bank');
       case 'items': return hasPermission('manage_inventory');
+      case 'issue': return hasPermission('manage_inventory');
       case 'sales': return hasPermission('manage_sales');
       case 'purchases': return hasPermission('manage_purchases');
       case 'production': return hasPermission('manage_production');
@@ -165,7 +177,7 @@ function AppContent() {
   React.useEffect(() => {
     if (!checkTabPermission(activeTab)) {
       const allowedTabs: NavigationTab[] = [
-        'dashboard', 'parties', 'cash-bank', 'items', 'sales', 'purchases',
+        'dashboard', 'parties', 'cash-bank', 'items', 'issue', 'sales', 'purchases',
         'production', 'logistics', 'tyre-management', 'employees', 'evidence', 'users', 'settings'
       ];
       const firstAllowed = allowedTabs.find(t => checkTabPermission(t));
@@ -459,6 +471,11 @@ function AppContent() {
           title: 'Inventory',
           subtitle: 'Products, raw materials, stock levels.',
         };
+      case 'issue':
+        return {
+          title: 'Issue',
+          subtitle: 'Move stock from a location to its sub-locations, and bring it back with returns.',
+        };
       case 'settings':
         return {
           title: 'Company & Operations Settings',
@@ -543,7 +560,7 @@ function AppContent() {
         onSelectTab={setActiveTab}
         collapsed={sidebarCollapsed}
         onToggleCollapsed={() => setSidebarCollapsed((v) => !v)}
-        partiesCount={counts?.parties ?? parties.length}
+        partiesCount={counts?.parties ?? businessParties.length}
         itemsCount={counts?.items ?? items.length}
         salesCount={(counts?.sales ?? sales.length) + (counts?.orders ?? orders.filter(o => o.type === 'sales').length)}
         purchasesCount={(counts?.purchases ?? purchases.length) + (counts?.orders ?? orders.filter(o => o.type === 'purchase').length)}
@@ -584,7 +601,7 @@ function AppContent() {
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
           {activeTab === 'dashboard' && hasPermission('view_dashboard') && (
             <DashboardView
-              parties={parties}
+              parties={businessParties}
               transactions={transactions}
               settings={settings}
               onNavigateToParties={() => setActiveTab('parties')}
@@ -605,7 +622,8 @@ function AppContent() {
 
           {activeTab === 'parties' && (hasPermission('manage_parties') || hasPermission('record_payments')) && (
             <PartiesView
-              parties={parties}
+              parties={businessParties}
+              locationParties={locationParties}
               transactions={transactions}
               sales={sales}
               purchases={purchases}
@@ -651,11 +669,21 @@ function AppContent() {
               categories={categories}
               units={units}
               locations={locations}
+              subLocations={subLocations}
               settings={settings}
               stockAdjustments={stockAdjustments}
               inventoryUnits={inventoryUnits}
               parties={parties}
               vehicles={vehicles}
+            />
+          )}
+
+          {activeTab === 'issue' && hasPermission('manage_inventory') && (
+            <IssuesView
+              issues={issues}
+              items={items}
+              locations={locations}
+              subLocations={subLocations}
             />
           )}
 
@@ -675,8 +703,9 @@ function AppContent() {
               sales={sales}
               saleInvoices={saleInvoices}
               purchaseOrders={purchases}
-              parties={parties}
+              parties={businessParties}
               items={items}
+              locations={locations}
               inventoryUnits={inventoryUnits}
               settings={settings}
               onAddSale={handleAddSale}
@@ -702,8 +731,9 @@ function AppContent() {
             <OrdersView
               sales={sales}
               purchaseOrders={purchases}
-              parties={parties}
+              parties={businessParties}
               items={items}
+              locations={locations}
               inventoryUnits={inventoryUnits}
               settings={settings}
               onAddSale={handleAddSale}
@@ -839,7 +869,7 @@ function AppContent() {
       <RecordPaymentModal
         isOpen={paymentModalState.isOpen}
         onClose={() => setPaymentModalState({ isOpen: false, type: 'payment_in' })}
-        parties={parties}
+        parties={businessParties}
         defaultPartyId={paymentModalState.partyId}
         defaultType={paymentModalState.type}
         accounts={accounts}
@@ -850,7 +880,7 @@ function AppContent() {
       <TransactionFormModal
         isOpen={isVoucherModalOpen}
         onClose={() => setIsVoucherModalOpen(false)}
-        parties={parties}
+        parties={businessParties}
         defaultPartyId={voucherModalPartyId}
         onSave={handleAddTransaction}
         currencySymbol={settings.currency.symbol}
@@ -862,7 +892,7 @@ function AppContent() {
       <CreateSaleInvoiceModal
         open={invoiceCreatorState.isOpen}
         onClose={() => setInvoiceCreatorState({ isOpen: false })}
-        parties={parties}
+        parties={businessParties}
         sales={sales}
         accounts={accounts}
         settings={settings}

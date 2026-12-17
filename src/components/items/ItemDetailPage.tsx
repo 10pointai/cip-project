@@ -28,6 +28,8 @@ const MOVEMENT_CHIPS: Record<string, { label: string; cls: string }> = {
   diesel_issue_reversal: { label: 'Diesel Return', cls: 'bg-[var(--color-info-container)] text-[var(--color-on-info-container)] opacity-55' },
   transfer_out: { label: 'Transfer Out', cls: 'bg-[var(--color-tertiary-container)] text-[var(--color-on-tertiary-container)]' },
   transfer_in: { label: 'Transfer In', cls: 'bg-[var(--color-tertiary-container)] text-[var(--color-on-tertiary-container)]' },
+  issue_out: { label: 'Issued', cls: 'bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]' },
+  issue_return: { label: 'Issue Return', cls: 'bg-[var(--color-success-container)] text-[var(--color-on-success-container)]' },
 };
 
 interface ItemDetailPageProps {
@@ -55,6 +57,8 @@ const MOVEMENT_LABELS: Record<string, string> = {
   diesel_issue_reversal: 'Diesel Issue Reversal',
   transfer_out: 'Stock Transfer Out',
   transfer_in: 'Stock Transfer In',
+  issue_out: 'Issued to Sub-location',
+  issue_return: 'Returned from Sub-location',
 };
 
 /** The movement's DOC AND REF primary text — "whatever ref number" the ledger
@@ -430,8 +434,10 @@ export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit 
                           </td>
                           {/* Party / Source — the party name; production
                               batches carry theirs here. Fleet diesel fills
-                              source is the VEHICLE the fill was issued to
-                              (resolved by the server on the ledger row). */}
+                              source is the VEHICLE the fill was issued to,
+                              sub-location issues carry the SUB-LOCATION the
+                              stock moved to/from (all resolved by the server
+                              on the ledger row). */}
                           <td className="py-2.5 px-3">
                             <span className="font-semibold text-[var(--color-on-surface)] block max-w-[180px] truncate" title={mov.sourcePartyOrBatch}>
                               {mov.sourcePartyOrBatch || '—'}
@@ -443,6 +449,14 @@ export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit 
                               // (covers legacy rows whose stored notes did).
                               <span className="text-[10px] text-[var(--color-on-surface-variant)] block">
                                 {mov.type === 'diesel_issue' ? 'Diesel Issue' : 'Diesel Issue Reversal'}
+                              </span>
+                            ) : mov.type === 'issue_out' || mov.type === 'issue_return' ? (
+                              // Sub-location issues: the subtext is ONLY the
+                              // short label — the sub-location sits in Party /
+                              // Source and the qty in In / Out (user rule
+                              // 2026-12-17: never repeat the stored notes).
+                              <span className="text-[10px] text-[var(--color-on-surface-variant)] block">
+                                {mov.type === 'issue_out' ? 'Issued to sub-location' : 'Returned from sub-location'}
                               </span>
                             ) : mov.notes && (
                               <span className="text-[10px] text-[var(--color-on-surface-variant)] block max-w-[180px] truncate" title={mov.notes}>

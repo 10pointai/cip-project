@@ -35,7 +35,7 @@ import {
   CreditCard,
   Wallet,
 } from 'lucide-react';
-import { Order, OrderItem, OrderType, SalesStage, PurchaseStage, Party, Item, CompanySettings, Sale, SaleInvoice, Purchase, PaymentMode, InventoryUnit, BatchMix, ProductionBatchRun, isTyreItemName } from '../../types';
+import { Order, OrderItem, OrderType, SalesStage, PurchaseStage, Party, Item, ItemLocation, CompanySettings, Sale, SaleInvoice, Purchase, PaymentMode, InventoryUnit, BatchMix, ProductionBatchRun, isTyreItemName, isInternalParty } from '../../types';
 import { cloudStore as localDb } from '../../services/cloudStore';
 import { AddPurchaseModal } from './AddPurchaseModal';
 import { BulkSalesCreateModal } from './BulkSalesCreateModal';
@@ -107,6 +107,9 @@ interface OrdersViewProps {
   purchaseOrders: Purchase[];
   parties: Party[];
   items: Item[];
+  /** Stockyard location masters (§2) — recipients of a sale-to-location
+   *  (internal transfer) in the bulk-create grid */
+  locations?: ItemLocation[];
   /** Trackable register (asset items' units) — the sale-line unit selector reads it */
   inventoryUnits?: InventoryUnit[];
   settings: CompanySettings;
@@ -142,6 +145,7 @@ export function OrdersView({
   purchaseOrders,
   parties,
   items,
+  locations = [],
   inventoryUnits = [],
   settings,
   onAddSale,
@@ -1881,11 +1885,25 @@ export function OrdersView({
 
                       {/* Party Name — legal name; trade name on the next line */}
                       <td className="py-3.5 px-3">
-                        <div className="font-bold text-[var(--color-on-surface)] max-w-[180px] truncate">
-                          {order.purchaseStage === 'rfq' && (!order.partyName || order.partyName.includes('Unassigned') || order.partyId === 'unassigned') ? (
-                            <span className="italic text-[var(--color-on-surface-variant)] font-semibold">Unassigned (RFQ)</span>
-                          ) : (
-                            parties.find((p) => p.id === order.partyId)?.name || order.partyName || '—'
+                        <div className="flex items-center gap-1.5 max-w-[200px]">
+                          <div className="font-bold text-[var(--color-on-surface)] max-w-[180px] truncate">
+                            {order.purchaseStage === 'rfq' && (!order.partyName || order.partyName.includes('Unassigned') || order.partyId === 'unassigned') ? (
+                              <span className="italic text-[var(--color-on-surface-variant)] font-semibold">Unassigned (RFQ)</span>
+                            ) : (
+                              parties.find((p) => p.id === order.partyId)?.name || order.partyName || '—'
+                            )}
+                          </div>
+                          {/* INTERNAL TRANSFER (2026-12-15): the badge marks the
+                              system GRN (purchases) and location-transfer sales */}
+                          {(order.isInternal || order.soldToLocationId) && (
+                            <span
+                              className="shrink-0 text-[8px] font-black uppercase tracking-wide px-1.5 py-0.5 rounded-md bg-[var(--color-secondary-container)] text-[var(--color-on-secondary-container)]"
+                              title={order.type === 'purchase'
+                                ? `Internal transfer GRN — supplied by this location's stock (sale ${order.sourceSaleNumber || '—'}; received at the destination)`
+                                : `Internal transfer — goods received at ${order.soldToLocationName || 'the location'}; GRN issued on the source location's party`}
+                            >
+                              Transfer
+                            </span>
                           )}
                         </div>
                         {(() => {
@@ -2025,7 +2043,9 @@ export function OrdersView({
                   <Ban className="w-3.5 h-3.5" />{' '}
                   {target.type === 'sales'
                     ? (target.isInvoiced ? 'Sale locked — included in an invoice' : 'Legacy invoiced sale — locked')
-                    : 'Purchase locked — goods received'}
+                    : (target.isInternal
+                        ? `Internal transfer GRN — system-owned by sale ${target.sourceSaleNumber || ''} (edit/cancel the sale instead)`
+                        : 'Purchase locked — goods received')}
                 </div>
               );
             }
@@ -3185,6 +3205,7 @@ export function OrdersView({
         onClose={() => setIsBulkCreateOpen(false)}
         parties={parties}
         items={items}
+        locations={locations}
         settings={settings}
         existingNumbers={knownDocNumbers}
         onAddSale={onAddSale}

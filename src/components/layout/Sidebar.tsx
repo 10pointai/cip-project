@@ -26,6 +26,7 @@ import {
   FolderOpen,
   LogOut,
   KeyRound,
+  PackageCheck,
   User,
 } from 'lucide-react';
 import { CompanySettings, UserPermissions } from '../../types';
@@ -51,6 +52,7 @@ export type NavigationTab =
   | 'parties'
   | 'cash-bank'
   | 'items'
+  | 'issue'
   | 'evidence'
   | 'settings'
   | 'logistics'
@@ -134,6 +136,14 @@ export function Sidebar({
       id: 'items',
       label: 'Inventory',
       icon: Boxes,
+      badge: null,
+      permissionCheck: (has) => has('manage_inventory'),
+    },
+    {
+      // ISSUE (2026-12-16): move stock into sub-locations (+ returns)
+      id: 'issue',
+      label: 'Issue',
+      icon: PackageCheck,
       badge: null,
       permissionCheck: (has) => has('manage_inventory'),
     },

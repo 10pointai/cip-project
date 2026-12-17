@@ -1,6 +1,6 @@
 export type PartyType = 'vendor' | 'customer' | 'transporter' | 'both';
 
-export type PartyCategory = 
+export type PartyCategory =
   | 'Bitumen & Emulsion'
   | 'Stone Aggregates & GSB'
   | 'Cement & Flyash'
@@ -10,7 +10,16 @@ export type PartyCategory =
   | 'Govt Dept (NHAI/PWD/MSRDC)'
   | 'Private Developer'
   | 'Transporter & Logistics'
-  | 'General Supplies';
+  | 'General Supplies'
+  /** INTERNAL TRANSFER counterpart (2026-12-15): the one auto party per stock
+   *  location that represents the location as a customer/vendor in the books
+   *  whenever a sale is done to a location (the location buys via GRN). */
+  | 'Internal Location';
+
+/** INTERNAL LOCATION PARTY test — every business picker / directory filters
+ *  these out; they exist only as the customer/vendor face of a stock location
+ *  in sale-to-location transfers (and their auto GRNs). */
+export const isInternalParty = (party?: Party | null): boolean => Boolean(party?.isInternal);
 
 export interface Address {
   street: string;
@@ -39,6 +48,16 @@ export interface Party {
   currentBalance: number; // positive = we will receive (Receivable), negative = we have to pay (Payable)
   notes?: string;
   isActive: boolean;
+  /** INTERNAL LOCATION PARTY (2026-12-15): the flag-marked party that stands
+   *  for one stock location in the books (sales done to a location + the auto
+   *  GRN of that transfer). Internal parties never appear in normal pickers
+   *  or the party directory; their balance nets to ~zero (receivable vs
+   *  payable mirror vouchers). */
+  isInternal?: boolean;
+  /** FK item_locations — the location this internal party represents (null on
+   *  normal parties). Golden Rule §2: the location's display name is JOINed
+   *  at read time; the party's own name is kept in step on location rename. */
+  internalLocationId?: string;
   createdAt: string;
   updatedAt: string;
   // DONE-BY AUDIT (2026-11-21): FKs only (Golden Rule §2) — the acting user's
@@ -241,10 +260,90 @@ export interface ItemLocation extends DoneByAudit {
   createdAt: string;
 }
 
+/** SUB-LOCATION (2026-12-16): a named subdivision of ONE stock location
+ *  (one level deep — a sub-location never has children). Master data only:
+ *  NOT referenced by stock, sales, purchases or any picker yet — it lives in
+ *  its own table (item_sub_locations) so it never leaks into the location
+ *  lists those features read. Add/edit only (no delete, user decision). */
+export interface ItemSubLocation extends DoneByAudit {
+  id: string;
+  /** FK item_locations — the parent location (§2: id only, name JOINed) */
+  locationId: string;
+  name: string;
+  code?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+/** ISSUE (2026-12-16, revised same day): moves `quantity` of a product OUT
+ *  of a location's stock into one of that location's SUB-LOCATIONS. A real
+ *  stock reduction: one 'issue_out' ledger row (FIFO outward) — the location
+ *  shows only the remaining stock. Issued stock comes back through RETURNS
+ *  (partial, logged; 'issue_return' inward to the SAME location at the rate
+ *  the issue consumed). Consumed qty (2026-12-17, MARK CONSUMED — diesel
+ *  burned in a generator etc.) is stock that is USED UP: it leaves the
+ *  outstanding balance and can never be returned (books-only record — the
+ *  location already kept the 'issue_out' at issue time, no ledger row). One
+ *  entry per issued row (ISS-YYYY-NNNN). Qty is locked after issue. Never
+ *  deleted. */
+export interface ItemIssue extends DoneByAudit {
+  id: string;
+  issueNumber: string;
+  itemId: string; // FK items
+  locationId: string; // FK item_locations — the location the stock left
+  subLocationId: string; // FK item_sub_locations — must belong to locationId
+  quantity: number; // issued qty (locked after issue)
+  date: string; // YYYY-MM-DD
+  notes?: string;
+  createdAt: string;
+  updatedAt?: string;
+  // Hydrated read-time view fields (§2 — never persisted)
+  itemName?: string;
+  itemCode?: string;
+  unit?: string;
+  locationName?: string;
+  subLocationName?: string;
+  subLocationCode?: string;
+  /** Σ returns; outstanding = quantity − returnedQuantity − consumedQuantity */
+  returnedQuantity?: number;
+  /** Σ consumptions (2026-12-17) — used-up qty that cannot be returned */
+  consumedQuantity?: number;
+  outstandingQuantity?: number;
+  status?: 'issued' | 'partly_returned' | 'returned' | 'consumed';
+  returns?: ItemIssueReturn[];
+  consumptions?: ItemIssueConsumption[];
+}
+
+/** One RETURN of issued stock back into the issue's location (2026-12-16). */
+export interface ItemIssueReturn extends DoneByAudit {
+  id: string;
+  returnNumber: string; // ISR-YYYY-NNNN (server-minted)
+  issueId: string; // FK item_issues
+  quantity: number;
+  date: string;
+  notes?: string;
+  createdAt: string;
+}
+
+/** One MARK-CONSUMED entry (2026-12-17): issued stock that was USED UP
+ *  (diesel burned in a generator, etc.) — removed from the outstanding
+ *  balance forever, never returned. Books-only: no stock movement (the
+ *  location already kept the 'issue_out' at issue time; the ledger row is the
+ *  ISS- itself). */
+export interface ItemIssueConsumption extends DoneByAudit {
+  id: string;
+  consumptionNumber: string; // ISC-YYYY-NNNN (server-minted)
+  issueId: string; // FK item_issues
+  quantity: number;
+  date: string;
+  notes?: string;
+  createdAt: string;
+}
+
 export interface StockMovementLog {
   id: string;
   date: string;
-  type: 'purchase_inward' | 'production_output' | 'production_consumed' | 'production_consumed_reversal' | 'sale_dispatch' | 'opening' | 'reconciliation_in' | 'reconciliation_out' | 'adjustment_increase' | 'adjustment_decrease' | 'dispatch_reversal' | 'inward_reversal' | /** fleet diesel fuel-fill issue from a location's stock (2026-11-17) */ 'diesel_issue' | /** the fill's stock restoration on edit/delete (2026-11-17) */ 'diesel_issue_reversal' | /** STOCK TRANSFER (2026-11-17): leaves one location … */ 'transfer_out' | /** … and lands on another (paired, one adjustment doc) */ 'transfer_in';
+  type: 'purchase_inward' | 'production_output' | 'production_consumed' | 'production_consumed_reversal' | 'sale_dispatch' | 'opening' | 'reconciliation_in' | 'reconciliation_out' | 'adjustment_increase' | 'adjustment_decrease' | 'dispatch_reversal' | 'inward_reversal' | /** fleet diesel fuel-fill issue from a location's stock (2026-11-17) */ 'diesel_issue' | /** the fill's stock restoration on edit/delete (2026-11-17) */ 'diesel_issue_reversal' | /** STOCK TRANSFER (2026-11-17): leaves one location … */ 'transfer_out' | /** … and lands on another (paired, one adjustment doc) */ 'transfer_in' | /** ISSUE to a sub-location (2026-12-16) */ 'issue_out' | /** return of issued stock */ 'issue_return';
   quantity: number; // positive for additions, negative for deductions
   balanceAfter: number;
   // Actual-cost snapshots (facts-as-of-event; numeric snapshots per documentation §2):
@@ -1392,6 +1491,17 @@ export interface Sale {
   /** Included in a CONSOLIDATED Sales Invoice (see SaleInvoice) — the sale is
    *  locked (no edit / stage issue / delete) and counted as Completed. */
   isInvoiced?: boolean;
+  /** SALE TO A LOCATION (2026-12-15): presence marks an INTERNAL TRANSFER —
+   *  FK item_locations, the location the goods were transferred TO (which is
+   *  also the sale's party via its internal location party). The party lock
+   *  still holds (partyId = the internal party); the locationId is the §2
+   *  FK authority for the transfer display ("From <line location> to <this>"). */
+  soldToLocationId?: string;
+  /** Hydrated read-time view (JOIN item_locations) — never persisted. */
+  soldToLocationName?: string;
+  /** FK purchase_orders — the AUTO-GENERATED internal GRN of this transfer
+   *  (books the payable leg against the internal location party). */
+  internalPurchaseId?: string;
   // Attached child rows (hydrated at read)
   items: SalesOrderItem[];
   stages: SalesOrderStage[]; // chronological (oldest first)
@@ -1566,6 +1676,15 @@ export interface Purchase {
   date: string;
   status: OrderStatus;
   notes?: string;
+  /** INTERNAL TRANSFER GRN (2026-12-15): system-generated by a sale done to a
+   *  location — books the goods inward at the buying location and the payable
+   *  against the internal location party. Immutable from the Purchases module:
+   *  it follows its sale (sourceSaleId FK) instead. */
+  isInternal?: boolean;
+  /** FK sales_orders — the sale whose transfer this GRN recorded. */
+  sourceSaleId?: string;
+  /** Hydrated read-time view (JOIN sales_orders) — the sale's RST number. */
+  sourceSaleNumber?: string;
   inventoryApplied: boolean;
   // cashApplied = "payment flow applied (locked)" — true for BOTH the account
   // and the credit flow; settlementType tells which one.

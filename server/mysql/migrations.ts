@@ -338,6 +338,11 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           current_balance DECIMAL(15,2) DEFAULT 0.00,
           notes TEXT,
           is_active BOOLEAN DEFAULT TRUE,
+          -- INTERNAL LOCATION PARTY (2026-12-15): the one flag-marked party per
+          -- stock location standing in as customer/vendor in sale-to-location
+          -- transfers (§2 — names JOIN at read time, never stored).
+          is_internal BOOLEAN DEFAULT FALSE,
+          internal_location_id VARCHAR(64) COMMENT 'FK item_locations — the location this internal party represents',
           -- DONE-BY AUDIT (2026-11-21): acting user FKs (Golden Rule §2 —
           -- display names JOIN from users at read time, stored nowhere).
           created_by_id VARCHAR(64),
@@ -346,7 +351,8 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           updated_at VARCHAR(64),
           INDEX idx_party_type (type),
           INDEX idx_party_category (category),
-          INDEX idx_party_name (name)
+          INDEX idx_party_name (name),
+          INDEX idx_party_internal (internal_location_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
@@ -365,6 +371,28 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         }
       } catch (alterErr: any) {
         console.warn('[MySQL Migration] Parties actor columns alter check notice:', alterErr.message);
+      }
+
+      // INTERNAL LOCATION PARTY (2026-12-15): idempotent columns on parties for
+      // deployments created before this feature (§2 — the location FK only).
+      try {
+        const [partyIntCols]: any = await conn.query('SHOW COLUMNS FROM parties');
+        const partyIntNames = (partyIntCols || []).map((c: any) => c.Field);
+        if (!partyIntNames.includes('is_internal')) {
+          await conn.query('ALTER TABLE parties ADD COLUMN is_internal BOOLEAN DEFAULT FALSE AFTER is_active');
+          console.log('[MySQL Migration] Added is_internal column to parties table.');
+        }
+        if (!partyIntNames.includes('internal_location_id')) {
+          await conn.query("ALTER TABLE parties ADD COLUMN internal_location_id VARCHAR(64) NULL COMMENT 'FK item_locations — the location this internal party represents' AFTER is_internal");
+          console.log('[MySQL Migration] Added internal_location_id column to parties table.');
+        }
+        try {
+          await conn.query('CREATE INDEX idx_party_internal ON parties (internal_location_id)');
+        } catch (idxErr: any) {
+          if (!/dup|exists|duplicate/i.test(idxErr.message || '')) throw idxErr;
+        }
+      } catch (partyIntErr: any) {
+        console.warn('[MySQL Migration] Parties internal-party columns alter check notice:', partyIntErr.message);
       }
 
       // 4. Categories, Units, Locations
@@ -408,6 +436,83 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           created_by_id VARCHAR(64),
           updated_by_id VARCHAR(64),
           created_at VARCHAR(64)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      // 4b. Sub-locations (2026-12-16): one-level subdivisions of a location.
+      // Own table on purpose — item_locations feeds every stock / sale /
+      // purchase picker (and mints an internal party per row), sub-locations
+      // must stay out of all of them. location_id FK only (§2).
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS item_sub_locations (
+          id VARCHAR(64) PRIMARY KEY,
+          location_id VARCHAR(64) NOT NULL COMMENT 'FK item_locations — the parent location',
+          name VARCHAR(128) NOT NULL,
+          code VARCHAR(32),
+          created_by_id VARCHAR(64),
+          updated_by_id VARCHAR(64),
+          created_at VARCHAR(64) NOT NULL,
+          updated_at VARCHAR(64),
+          INDEX idx_subloc_location (location_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      // 4c. Issues (2026-12-16): product stock moved OUT of a location into
+      // one of its sub-locations ('issue_out' ledger rows). FKs only (§2).
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS item_issues (
+          id VARCHAR(64) PRIMARY KEY,
+          issue_number VARCHAR(64) NOT NULL,
+          item_id VARCHAR(64) NOT NULL COMMENT 'FK items',
+          location_id VARCHAR(64) NOT NULL COMMENT 'FK item_locations — where the stock sits',
+          sub_location_id VARCHAR(64) NOT NULL COMMENT 'FK item_sub_locations',
+          quantity DECIMAL(15,3) NOT NULL DEFAULT 0.000,
+          date VARCHAR(32) NOT NULL,
+          notes TEXT,
+          created_by_id VARCHAR(64),
+          updated_by_id VARCHAR(64),
+          created_at VARCHAR(64) NOT NULL,
+          updated_at VARCHAR(64),
+          UNIQUE KEY uq_issue_number (issue_number),
+          INDEX idx_issue_item_loc (item_id, location_id),
+          INDEX idx_issue_subloc (sub_location_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      // 4d. Issue returns (2026-12-16): issued stock brought back into the
+      // issue's location (partial, logged). FK to item_issues only (§2).
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS item_issue_returns (
+          id VARCHAR(64) PRIMARY KEY,
+          return_number VARCHAR(64) NOT NULL,
+          issue_id VARCHAR(64) NOT NULL COMMENT 'FK item_issues',
+          quantity DECIMAL(15,3) NOT NULL DEFAULT 0.000,
+          date VARCHAR(32) NOT NULL,
+          notes TEXT,
+          created_by_id VARCHAR(64),
+          created_at VARCHAR(64) NOT NULL,
+          UNIQUE KEY uq_issue_return_number (return_number),
+          INDEX idx_isr_issue (issue_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      // 4e. Issue consumptions (2026-12-17): issued stock marked USED UP
+      // (diesel burned in a generator, …). Books-only record — no ledger row
+      // (the location already kept the issue's 'issue_out'); consumed qty
+      // leaves the outstanding balance forever and can never be returned.
+      // FK to item_issues only (§2).
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS item_issue_consumptions (
+          id VARCHAR(64) PRIMARY KEY,
+          consumption_number VARCHAR(64) NOT NULL,
+          issue_id VARCHAR(64) NOT NULL COMMENT 'FK item_issues',
+          quantity DECIMAL(15,3) NOT NULL DEFAULT 0.000,
+          date VARCHAR(32) NOT NULL,
+          notes TEXT,
+          created_by_id VARCHAR(64),
+          created_at VARCHAR(64) NOT NULL,
+          UNIQUE KEY uq_issue_consumption_number (consumption_number),
+          INDEX idx_isc_issue (issue_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
@@ -2101,6 +2206,10 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           settlement_voucher_id VARCHAR(64) COMMENT 'FK transactions — the payment_in receipt voucher',
           settled_amount DECIMAL(15,2) COMMENT 'statutory snapshot of the settled total',
           settled_date VARCHAR(32) COMMENT 'date of the settlement stage',
+          -- SALE TO A LOCATION (2026-12-15): internal transfer destination FK +
+          -- the auto-issued GRN it produced (§2 — names JOIN at read).
+          sold_to_location_id VARCHAR(64) COMMENT 'FK item_locations — the location the goods were transferred TO',
+          internal_purchase_id VARCHAR(64) COMMENT 'FK purchase_orders — the auto-generated internal GRN of this transfer',
           -- DONE-BY AUDIT (2026-11-21): acting user FKs (§2 — names JOIN at read).
           created_by_id VARCHAR(64),
           updated_by_id VARCHAR(64),
@@ -2108,7 +2217,8 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           updated_at VARCHAR(64),
           INDEX idx_sales_number (sale_number),
           INDEX idx_sales_party (party_id),
-          INDEX idx_sales_status (status)
+          INDEX idx_sales_status (status),
+          INDEX idx_sales_transfer (sold_to_location_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
@@ -2145,6 +2255,28 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         console.warn('[MySQL Migration] sales_order_items unit_ids column notice:', soiUnitErr.message);
       }
 
+      // SALE TO A LOCATION (2026-12-15): transfer-destination + GRN-link FKs,
+      // idempotent (§2 — names are JOINed at read; ids only here).
+      try {
+        const [soCols]: any = await conn.query('SHOW COLUMNS FROM sales_orders');
+        const soNames = (soCols || []).map((c: any) => c.Field);
+        if (!soNames.includes('sold_to_location_id')) {
+          await conn.query("ALTER TABLE sales_orders ADD COLUMN sold_to_location_id VARCHAR(64) NULL COMMENT 'FK item_locations — the location the goods were transferred TO' AFTER settled_date");
+          console.log('[MySQL Migration] Added sold_to_location_id column to sales_orders table.');
+        }
+        if (!soNames.includes('internal_purchase_id')) {
+          await conn.query("ALTER TABLE sales_orders ADD COLUMN internal_purchase_id VARCHAR(64) NULL COMMENT 'FK purchase_orders — the auto-generated internal GRN of this transfer' AFTER sold_to_location_id");
+          console.log('[MySQL Migration] Added internal_purchase_id column to sales_orders table.');
+        }
+        try {
+          await conn.query('CREATE INDEX idx_sales_transfer ON sales_orders (sold_to_location_id)');
+        } catch (idxErr: any) {
+          if (!/dup|exists|duplicate/i.test(idxErr.message || '')) throw idxErr;
+        }
+      } catch (soTransferErr: any) {
+        console.warn('[MySQL Migration] sales_orders transfer columns notice:', soTransferErr.message);
+      }
+
       await conn.query(`
         CREATE TABLE IF NOT EXISTS sales_order_stages (
           id VARCHAR(64) PRIMARY KEY,
@@ -2179,11 +2311,16 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           settlement_voucher_id VARCHAR(64) COMMENT 'FK transactions — the payment_out payout voucher',
           settled_amount DECIMAL(15,2) COMMENT 'statutory snapshot of the settled total',
           settled_date VARCHAR(32) COMMENT 'date of the settlement stage',
+          -- INTERNAL TRANSFER GRN (2026-12-15): system-generated by a sale done
+          -- to a location; follows its sale (source_sale_id FK) for its whole life.
+          is_internal BOOLEAN DEFAULT FALSE,
+          source_sale_id VARCHAR(64) COMMENT 'FK sales_orders — the sale whose transfer this GRN recorded',
           created_at VARCHAR(64) NOT NULL,
           updated_at VARCHAR(64),
           INDEX idx_purch_number (purchase_number),
           INDEX idx_purch_party (party_id),
-          INDEX idx_purch_status (status)
+          INDEX idx_purch_status (status),
+          INDEX idx_purch_source_sale (source_sale_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
@@ -2217,6 +2354,28 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         }
       } catch (poiUnitErr: any) {
         console.warn('[MySQL Migration] purchase_order_items unit_entry column notice:', poiUnitErr.message);
+      }
+
+      // INTERNAL TRANSFER GRN (2026-12-15): a system purchase created by a sale
+      // done to a location — idempotent columns (§2 — ids only, names JOINed).
+      try {
+        const [poCols]: any = await conn.query('SHOW COLUMNS FROM purchase_orders');
+        const poNames = (poCols || []).map((c: any) => c.Field);
+        if (!poNames.includes('is_internal')) {
+          await conn.query('ALTER TABLE purchase_orders ADD COLUMN is_internal BOOLEAN DEFAULT FALSE AFTER settled_date');
+          console.log('[MySQL Migration] Added is_internal column to purchase_orders table.');
+        }
+        if (!poNames.includes('source_sale_id')) {
+          await conn.query("ALTER TABLE purchase_orders ADD COLUMN source_sale_id VARCHAR(64) NULL COMMENT 'FK sales_orders — the sale whose transfer this GRN recorded' AFTER is_internal");
+          console.log('[MySQL Migration] Added source_sale_id column to purchase_orders table.');
+        }
+        try {
+          await conn.query('CREATE INDEX idx_purch_source_sale ON purchase_orders (source_sale_id)');
+        } catch (idxErr: any) {
+          if (!/dup|exists|duplicate/i.test(idxErr.message || '')) throw idxErr;
+        }
+      } catch (poInternalErr: any) {
+        console.warn('[MySQL Migration] purchase_orders internal-GRN columns notice:', poInternalErr.message);
       }
 
       await conn.query(`

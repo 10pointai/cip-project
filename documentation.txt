@@ -572,6 +572,207 @@ manual SQL, should you prefer to run it yourself:
     (sales); route legacy-module reads (Party detail orders list, Cash & Bank,
     Logistics) onto the new sale/purchase repositories.
 
+--------------------------------------------------------------------------------
+9. SALE TO A LOCATION — INTERNAL STOCK TRANSFER (2026-12-15)
+--------------------------------------------------------------------------------
+
+A sale may be booked TO A STOCK LOCATION as well as to a party. Bulk sales
+creation's recipient picker (BulkSalesCreateModal) lists parties AND stock
+locations (item_locations masters) in ONE list; a location selection flips
+the row into an internal transfer:
+
+  THE INVENTORY LEG
+    - Each line still picks its SOURCE location (the dispatch-location pick)
+      and posts its normal FIFO sale_dispatch outward from that bucket.
+    - An auto-issued internal GRN receives the same lines INTO the destination
+      (purchase_order_items.location_id = the destination FK) — purchase_inward
+      at the same rate. Net item stock is unchanged; the per-location buckets
+      move. One save completes the whole transfer.
+
+  THE INTERNAL LOCATION PARTY (user decision: pre-created per location)
+    - ONE flag-marked party per location: category 'Internal Location',
+      name = THE LOCATION'S OWN NAME VERBATIM (no prefix — 2026-12-16 user
+      directive; older "Internal — <Location>" rows self-heal at startup),
+      type 'both', isActive. PRE-CREATED for
+      every location from day one — eagerly on createLocation and backfilled
+      idempotently at every startup (backfillInternalLocationParties,
+      server/db.ts; the lazy findOrCreateInternalPartyForLocation remains the
+      healing path). The location is the party's ONLY face in pickers and
+      records: the party never appears in the directory or any business
+      picker (isInternalParty — App.tsx filters the parties prop stream once;
+      /api/parties maps the is_internal flag; the sidebar /api/counts badge
+      excludes internal parties).
+    - §2 FKs: sale.soldToLocationId / purchase.sourceSaleId /
+      party.internalLocationId are the authorities; the party's name mirrors
+      the location's CURRENT name on every use and on location rename
+      (updateLocation re-syncs it) — the location row is the source of truth.
+    - deleting a location with live transfer sales is REFUSED; deleting an
+      otherwise-empty location deactivates its internal party (books-only
+      record).
+
+  THE BOOKS — PARTY SPLIT (user decision 2026-12-16, supersedes the single-
+  party "both sides on one ledger" model of 2026-12-15)
+    - BOTH locations act as parties in a transfer. The sale order (and its
+      receivable voucher, forced credit flow) books on the party of the
+      DESTINATION location (where the goods go, Dr). The auto GRN's VENDOR is
+      the party of the SOURCE location (where the inventory leaves from) and
+      its purchase_bill payable voucher (settlement 'credit' at the
+      goods-receipt stage) books there (Cr).
+    - The GRN physically RECEIVES the stock INTO the destination location
+      (purchase_order_items.location_id = destination FK) — only its vendor
+      party is the source.
+    - Balances deliberately STAY OPEN: the destination ledger shows what it
+      received (Dr), the source ledger what it supplied (Cr) — internal
+      contra entries traceable on BOTH location ledgers (no auto-settle).
+    - A sale whose lines leave SEVERAL locations mints ONE GRN PER SOURCE
+      location (one vendor per purchase master). The GRN set is resolved by
+      scanning purchase_orders.source_sale_id (internalGrnsForSale);
+      sales_orders.internal_purchase_id keeps pointing at the first GRN for
+      backward compatibility.
+    - Sale EDIT: syncInternalPurchasesWithSale regroups the edited lines by
+      source — GRNs reconcile (stock compensation + voucher resize + stage
+      totals), emptied sources are deleted, new sources mint fresh GRNs.
+    - Sale CANCEL/DELETE: the whole GRN set cascades (stock back to source,
+      payables un-booked).
+
+  WHAT THE SALE CARRIES (user decisions)
+    - ALWAYS on credit: no settlement account, no auto payment-in (the bulk
+      modal's payment column renders disabled for location rows).
+    - Sales Order stage ONLY (quotations/invoices to a location are refused —
+      the stage picker disables Quotation); the GRN is issued ON THE SAVE.
+    - THE GRN MIRRORS THE ENTERED LINE VALUES (same item / qty / rate / GST —
+      statutory snapshot of the transfer document). GRN numbers are
+      SERVER-MINTED GRN-<year>-NNNN (server/db.ts nextInternalGrnNumber,
+      collision-checked vs. purchase master numbers + stage numbers).
+    - NOT allowed: produce-direct lines, serial-tracked (asset) items, a
+      source equal to the destination (all refused server-side AND in the
+      modal; the produce toggle renders inert on location rows).
+
+  SYSTEM-OWNED GRN + LIFECYCLE CASCADE (sales <-> purchases)
+    - The GRN carries is_internal + source_sale_id; the sale carries
+      internal_purchase_id. The Purchases module REFUSES to edit / add stages
+      to / delete an internal GRN (guards in updatePurchase / addPurchaseStage
+      / deletePurchase; the row carries a 'Transfer' badge and its actions
+      menu reports that it follows its sale).
+    - Sale EDIT with changed lines: syncInternalPurchaseWithSale re-mirrors
+      the GRN's items + date; updatePurchase's own inventory compensation
+      (reverse + re-receive) and payable voucher resize keep it in step.
+    - Sale CANCEL: the GRN is cancelled in the same beat (stock returns to
+      the source; the payable voucher un-books). Sale DELETE: the GRN is
+      deleted too (inward reversal + voucher un-book).
+
+  MYSQL (idempotent ALTERs in migrations.ts + liveSync/loadAllFromMysql)
+    - parties += is_internal BOOLEAN, internal_location_id VARCHAR(64) FK
+    - sales_orders += sold_to_location_id VARCHAR(64) FK,
+      internal_purchase_id VARCHAR(64) FK
+    - purchase_orders += is_internal BOOLEAN, source_sale_id VARCHAR(64) FK
+    - Sale hydration JOINs item_locations for soldToLocationName; purchase
+      hydration JOINs sales_orders for sourceSaleNumber (live views, §2).
+    - /api/parties maps the flag in BOTH fetch paths: azureSync
+      loadAllFromMysql AND financeService.mapPartyRow (the MySQL-aware
+      parties fetch). Missing the mapPartyRow mapping served internal
+      parties to the client unfiltered — the duplicate location+party entry
+      in the bulk recipient picker (fixed 2026-12-16).
+
+--------------------------------------------------------------------------------
+10. SUB-LOCATIONS (2026-12-16)
+--------------------------------------------------------------------------------
+
+Each stock location may carry named SUB-LOCATIONS, ONE level deep (a
+sub-location never has children). User decisions:
+  - Fields: Name (required) + Code (optional, stored upper-case). Name and
+    code are unique (case-insensitive) WITHIN the parent location only.
+  - Add / edit only — NO delete (no DELETE route exists). A sub-location can
+    never move to another parent. A location carrying sub-locations cannot
+    be deleted (deleteLocation refuses — no orphan rows).
+  - Read ONLY by Manage Locations and the ISSUE feature (§11): nothing in
+    stock, sales, purchases, production, transfers or any other picker
+    reads them. They live in their OWN table on
+    purpose — item_locations feeds every picker and mints an internal party
+    per row, so a parent_id column there would have leaked them everywhere.
+    They are also excluded from the /api/sync snapshot (getFullSnapshot).
+
+  MYSQL   item_sub_locations: id, location_id (FK item_locations, indexed),
+          name, code, created_by_id, updated_by_id, created_at, updated_at
+          (CREATE TABLE IF NOT EXISTS in migrations.ts; hydrated in
+          loadAllFromMysql; written by liveSyncSubLocation)
+  API     /api/sub-locations — GET (scoped to the user's allowed parent
+          locations), POST + PUT /:id (manage_inventory; business-rule
+          errors → 400)
+  CLIENT  'subLocations' collection, fetched only with the Inventory tab;
+          cloudStore.addSubLocation/updateSubLocation AWAIT the server so
+          validation errors reach the form. UI: Inventory → Manage Locations
+          → each location row → "Sub-locations (N)" expandable panel.
+
+--------------------------------------------------------------------------------
+11. ISSUE — STOCK MOVED INTO SUB-LOCATIONS (2026-12-16, revised)
+--------------------------------------------------------------------------------
+
+New sidebar tab "Issue" (gate: manage_inventory). Issuing MOVES product
+stock out of a location into one of that location's sub-locations. User
+decisions:
+  - REAL STOCK REDUCTION: each issue posts an 'issue_out' row through
+    adjustItemStock (reference_type 'item_issue', reference_id = issue id,
+    reference_number = ISS-no). The location shows only the REMAINING stock;
+    the row appears in the item ledger and FIFO consumes at the blended rate.
+  - RETURNS bring stock back: partial allowed, each logged in
+    item_issue_returns (ISR-YYYY-NNNN), always into the SAME location. Each
+    posts an 'issue_return' inward row at the rate the issue's 'issue_out'
+    row consumed (same rule as dispatch reversals), so the cost is not
+    distorted. Return qty ≤ outstanding.
+  - MARK CONSUMED (2026-12-17, user decision): issued stock that was USED UP
+    (diesel burned in a generator, …) is written off via
+    item_issue_consumptions (ISC-YYYY-NNNN). Consumed qty leaves the
+    outstanding balance NEVER to return: outstanding = issued − returned −
+    consumed. BOOKS-ONLY record — the location's stock already left at issue
+    time, so no ledger row posts and no stock changes. Partial consumes
+    allowed; returns and consumption share the same outstanding pool.
+  - Each issue shows Issued / Consumed / Returned / Outstanding and a
+    derived status: issued → partly_returned → returned | consumed
+    (fully-consumed issues get the 'Consumed' chip; computed by
+    hydrateIssue, not stored).
+  - ONE ENTRY PER ROW: a New Issue save with N rows mints N entries
+    (ISS-YYYY-NNNN, server-minted). Rows validate together (they share the
+    location's remaining stock) and the batch is all-or-nothing.
+  - NEVER DELETE (no DELETE route). UI EDIT REMOVED (2026-12-17, user
+    decision — the ⋮ actions menu carries only Return + Mark Consumed); the
+    PUT route remains server-side only (sub-location same location / date /
+    notes). Qty, item and location are LOCKED once issued: use Return to
+    bring stock back, Mark Consumed to write it off, or a new issue to send
+    more.
+  - SALES are not restricted by issues (issued stock has already left the
+    location). Sales keep the original over-stock WARNING only.
+  - No backfill: entries from the earlier earmark-only build were test data.
+
+  MYSQL   item_issues: id, issue_number (UNIQUE), item_id, location_id,
+          sub_location_id (FKs, §2), quantity, date, notes, created_by_id,
+          updated_by_id, created_at, updated_at
+          item_issue_returns: id, return_number (UNIQUE), issue_id (indexed),
+          quantity, date, notes, created_by_id, created_at
+          item_issue_consumptions (2026-12-17): id, consumption_number
+          (UNIQUE), issue_id (indexed), quantity, date, notes,
+          created_by_id, created_at
+          (all CREATE TABLE IF NOT EXISTS; hydrated in loadAllFromMysql;
+          written by liveSyncIssue / liveSyncIssueReturn /
+          liveSyncIssueConsumption; ledger rows go to stock_movements as
+          usual — consumptions post NONE; excluded from the /api/sync
+          snapshot)
+  API     /api/issues — GET (scoped by location; each issue carries its
+          returns + consumptions + returned/consumed/outstanding/status),
+          POST {rows:[...]},
+          PUT /:id (sub-location/date/notes; UI-no-longer-called),
+          POST /:id/returns {quantity, date, notes?},
+          POST /:id/consume {quantity, date, notes?} (2026-12-17);
+          business-rule errors → 400
+  CLIENT  'issues' collection (Issue tab). Issue / return / consume writes
+          AWAIT the server, then refresh (items too when stock changed —
+          consume is books-only, issues only).
+          UI: src/components/issues/IssuesView.tsx (register with expandable
+          returns + consumption records, New Issue rows, ⋮ actions menu per
+          row → Return to Inventory / Mark Consumed; Return + Mark Consumed
+          modals; Consumption column). Item ledger
+          labels: ItemDetailPage MOVEMENT_CHIPS / MOVEMENT_LABELS.
+
 ================================================================================
 END OF DOCUMENTATION — keep this file updated as modules are completed.
 ===============================================================================  item_location_mapping    Normalized per-item x per-location stock:

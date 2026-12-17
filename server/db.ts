@@ -13,6 +13,10 @@ import {
   ItemCategory,
   ItemUnit,
   ItemLocation,
+  ItemSubLocation,
+  ItemIssue,
+  ItemIssueReturn,
+  ItemIssueConsumption,
   ItemLocationStock,
   ProductionBatchRun,
   BatchMix,
@@ -115,6 +119,10 @@ import {
   liveSyncCategory,
   liveSyncUnit,
   liveSyncLocation,
+  liveSyncSubLocation,
+  liveSyncIssue,
+  liveSyncIssueReturn,
+  liveSyncIssueConsumption,
   liveSyncAccount,
   liveSyncTransfer,
   liveSyncAdjustment,
@@ -175,6 +183,15 @@ export interface DatabaseSchema {
   categories: ItemCategory[];
   units: ItemUnit[];
   locations: ItemLocation[];
+  /** One-level subdivisions of a location (2026-12-16) — master data only,
+   *  never part of the location lists or the /api/sync snapshot. */
+  subLocations?: ItemSubLocation[];
+  /** ISSUES (2026-12-16) — stock moved out of a location into a sub-location */
+  issues?: ItemIssue[];
+  /** Returns of issued stock back into the issue's location */
+  issueReturns?: ItemIssueReturn[];
+  /** Consumed issued stock (2026-12-17) — used up, never returned */
+  issueConsumptions?: ItemIssueConsumption[];
   stockAdjustments: ItemStockAdjustment[];
   productionBatches: ProductionBatchRun[];
   /** Batch mixes (recipes) — production feature (2026-11-12) */
@@ -267,6 +284,10 @@ class ServerLocalDatabase {
       categories: JSON.parse(JSON.stringify(SEED_CATEGORIES)),
       units: JSON.parse(JSON.stringify(SEED_UNITS)),
       locations: JSON.parse(JSON.stringify(SEED_LOCATIONS)),
+      subLocations: [],
+      issues: [],
+      issueReturns: [],
+      issueConsumptions: [],
       stockAdjustments: [],
       stockMovements: [],
       productionBatches: JSON.parse(JSON.stringify(SEED_BATCHES)),
@@ -328,6 +349,8 @@ class ServerLocalDatabase {
       if (!isMysqlConfigured()) {
         this.backfillOpeningMovements();
         this.backfillDirectSaleDispatchRows();
+        // Every location's internal party pre-exists (idempotent)
+        this.backfillInternalLocationParties();
       }
       this.isLoaded = true;
       console.log('[DB] Cloud-authoritative database engine initialized. Local JSON file writing decommissioned.');
@@ -450,6 +473,9 @@ class ServerLocalDatabase {
       // Direct-sale ledger trace backfill (idempotent): sale-bound runs
       // recorded before the trace rule get their one audit row now.
       this.backfillDirectSaleDispatchRows();
+      // Every location's internal party pre-exists on the live books too
+      // (idempotent; minted parties sync to MySQL through liveSyncParty)
+      this.backfillInternalLocationParties();
       this.persistSync();
           // Balance-stream sweep: accounts touched by vehicle expense entries
           // recompute their balance straight from the entry lists (opening +
@@ -474,8 +500,12 @@ class ServerLocalDatabase {
     this.ensureOrphanedTransactionsCleaned();
     // Item reads are views: movements are hydrated from the stock movement
     // ledger on every snapshot, whichever sync mode the client uses.
+    // SUB-LOCATIONS stay out of the snapshot (2026-12-16 user rule: they are
+    // fetched only by the Manage Locations screen via /api/sub-locations).
+    // ISSUES likewise ride their own endpoint (/api/issues).
+    const { subLocations: _subLocations, issues: _issues, issueReturns: _issueReturns, issueConsumptions: _issueConsumptions, ...snapshotBase } = this.data;
     const snapshot = {
-      ...this.data,
+      ...snapshotBase,
       items: this.data.items.map((i) => this.hydrateItemWithMovements(i)),
       // Sale/purchase display fields are live views: party/unit/location names
       // are re-resolved from the masters on every snapshot (Golden Rule §2).
@@ -503,7 +533,9 @@ class ServerLocalDatabase {
       localJsonStatus: 'decommissioned',
       lastUpdated: this.data.lastUpdated,
       counts: {
-        parties: this.data.parties.length,
+        // INTERNAL LOCATION PARTIES (2026-12-16) are books-only records — the
+        // badges count what the business surfaces actually show
+        parties: (this.data.parties || []).filter((p) => !(p as any).isInternal).length,
         transactions: this.data.transactions.length,
         items: this.data.items.length,
         categories: this.data.categories.length,
@@ -599,6 +631,101 @@ class ServerLocalDatabase {
 
   public getPartyById(id: string): Party | undefined {
     return this.data.parties.find((p) => p.id === id);
+  }
+
+  // ---------- INTERNAL LOCATION PARTIES (2026-12-15, sale-to-location) ----------
+  // A sale may be booked TO A STOCK LOCATION (an internal transfer): the
+  // location acts as the customer through ONE flag-marked party per location
+  // (category 'Internal Location'; hidden from every business picker). The
+  // location row is the §2 FK authority — the party is its face in the books,
+  // and its name is kept in step with the location's current name.
+
+  private findInternalPartyForLocation(locationId?: string | null): Party | undefined {
+    return locationId
+      ? this.data.parties.find((p) => (p as any).isInternal && (p as any).internalLocationId === locationId)
+      : undefined;
+  }
+
+  /** PRE-CREATED LOCATION PARTIES (2026-12-16): every stock location owns its
+   *  internal party from day one — minted eagerly at location creation AND
+   *  backfilled here at every startup (idempotent: only missing parties are
+   *  created; existing ones just get their location-name heal for free). The
+   *  party stays invisible as a selectable record everywhere — the LOCATION
+   *  is its only face in the pickers/records (Golden Rule §2). */
+  public backfillInternalLocationParties(): number {
+    let created = 0;
+    for (const loc of this.data.locations || []) {
+      try {
+        const before = this.findInternalPartyForLocation(loc.id);
+        this.findOrCreateInternalPartyForLocation(loc.id);
+        if (!before) created++;
+      } catch (e: any) {
+        console.warn(`[DB] Internal-location-party backfill failed for "${loc.name}":`, e.message);
+      }
+    }
+    if (created > 0) {
+      console.log(`[DB] Pre-created ${created} internal location part${created === 1 ? 'y' : 'ies'} at startup.`);
+    }
+    return created;
+  }
+
+  /** Resolves (or lazily creates) the internal party of a location; the name
+   *  always mirrors the location's CURRENT name on every use (rename healing,
+   *  no backfill job) and an inactive internal party re-activates. */
+  public findOrCreateInternalPartyForLocation(locationId: string, actorId?: string): Party {
+    const location = this.data.locations.find((l) => l.id === locationId);
+    if (!location) {
+      throw new Error('The selected location no longer exists — refresh and pick it again.');
+    }
+    // NAME = THE LOCATION'S OWN NAME (2026-12-16, user directive): no
+    // "Internal —" prefix — the party is the location, verbatim. Existing
+    // records self-heal to this convention on the next use/startup backfill.
+    const expectedName = location.name;
+    let party = this.findInternalPartyForLocation(locationId);
+    if (party) {
+      if (party.name !== expectedName || !party.isActive) {
+        party = this.updateParty(party.id, { name: expectedName, isActive: true }, actorId);
+        this.logAudit('UPDATE', 'PARTY', party.id, `Internal location party kept in step with location "${location.name}"`);
+      }
+      return party;
+    }
+    party = this.createParty(
+      {
+        name: expectedName,
+        type: 'both', // customer on the sale side, supplier on the GRN side
+        category: 'Internal Location',
+        contactPerson: '',
+        phone: '',
+        address: { street: '', city: '', state: '', stateCode: '', pincode: '' },
+        paymentTermsDays: 0,
+        creditLimit: 0,
+        openingBalance: 0,
+        openingBalanceType: 'to_pay',
+        isActive: true,
+        isInternal: true,
+        internalLocationId: locationId,
+      } as any,
+      actorId
+    );
+    this.logAudit('CREATE', 'PARTY', party.id, `Auto-created internal location party "${expectedName}" (sales to a location)`);
+    return party;
+  }
+
+  /** Server-minted internal-transfer GRN number: GRN-<year>-NNNN, collision
+   *  checked against EVERY purchase master number AND issued stage document
+   *  number (the same set the client's suggestRef scans — the server decides). */
+  private nextInternalGrnNumber(): string {
+    const known = new Set<string>();
+    for (const p of this.data.purchases || []) {
+      known.add(p.purchaseNumber);
+      for (const st of p.stages || []) known.add(st.stageNumber);
+    }
+    const year = new Date().getFullYear();
+    for (let n = 1; n < 9999; n++) {
+      const candidate = `GRN-${year}-${String(n).padStart(4, '0')}`;
+      if (!known.has(candidate)) return candidate;
+    }
+    return `GRN-${year}-${Date.now().toString().slice(-4)}`;
   }
 
   // DONE-BY AUDIT (2026-11-21): every mutating entry point takes an optional
@@ -876,6 +1003,16 @@ class ServerLocalDatabase {
       const vehicle = entry ? this.data.vehicles.find((v) => v.id === entry.vehicleId) : undefined;
       return vehicle?.vehicleNo;
     };
+    // ISSUES (2026-12-16): the movement's Party / Source is the SUB-LOCATION
+    // the stock moved to/from — resolved live (entry → issueId →
+    // subLocationId → name, §2), mirroring the MySQL JOIN path so a
+    // sub-location rename propagates into the ledger display.
+    const subLocationNameForMovement = (m: StockMovementRecord): string | undefined => {
+      if (m.referenceType !== 'item_issue' || !m.referenceId) return undefined;
+      const issue = (this.data.issues || []).find((i) => i.id === m.referenceId);
+      const sub = issue ? (this.data.subLocations || []).find((s) => s.id === issue.subLocationId) : undefined;
+      return sub?.name;
+    };
     // DONE-BY AUDIT (2026-11-27): actor names resolve live from the users
     // master (§2) — mirroring the MySQL ledger's users JOIN.
     const ledgerCreatorName = (m: StockMovementRecord): string | undefined => {
@@ -894,7 +1031,7 @@ class ServerLocalDatabase {
       movementValue: m.movementValue,
       valuationRateAfter: m.valuationRateAfter,
       referenceNumber: m.referenceNumber,
-      sourcePartyOrBatch: m.sourcePartyOrBatch || vehicleNoForMovement(m),
+      sourcePartyOrBatch: m.sourcePartyOrBatch || vehicleNoForMovement(m) || subLocationNameForMovement(m),
       notes: m.notes,
       createdById: m.createdById,
       createdByName: ledgerCreatorName(m),
@@ -1270,7 +1407,7 @@ class ServerLocalDatabase {
     }
   }
 
-  public adjustItemStock(id: string, delta: number, logType: 'purchase_inward' | 'production_output' | 'production_consumed' | 'production_consumed_reversal' | 'sale_dispatch' | 'opening' | 'adjustment_increase' | 'adjustment_decrease' | 'dispatch_reversal' | 'inward_reversal' | 'diesel_issue' | 'diesel_issue_reversal' | 'transfer_out' | 'transfer_in', refNo?: string, notes?: string, locationName?: string, partyId?: string, rate?: number, referenceId?: string, actorId?: string): Item {
+  public adjustItemStock(id: string, delta: number, logType: 'purchase_inward' | 'production_output' | 'production_consumed' | 'production_consumed_reversal' | 'sale_dispatch' | 'opening' | 'adjustment_increase' | 'adjustment_decrease' | 'dispatch_reversal' | 'inward_reversal' | 'diesel_issue' | 'diesel_issue_reversal' | 'transfer_out' | 'transfer_in' | 'issue_out' | 'issue_return', refNo?: string, notes?: string, locationName?: string, partyId?: string, rate?: number, referenceId?: string, actorId?: string): Item {
     const item = this.findItemRaw(id);
     if (!item) throw new Error(`Item ${id} not found.`);
     // TRACKABLE (asset) items carry NO aggregate stock — their physical units
@@ -1446,6 +1583,11 @@ class ServerLocalDatabase {
       case 'transfer_in':
         movement.referenceType = 'stock_adjustment';
         break;
+      // ISSUE to a sub-location and its returns: referenceId = the issue id
+      case 'issue_out':
+      case 'issue_return':
+        movement.referenceType = 'item_issue';
+        break;
       default:
         movement.referenceType = referenceId ? 'order_document' : 'order';
     }
@@ -1576,6 +1718,385 @@ class ServerLocalDatabase {
     return this.data.locations;
   }
 
+  // ---------- SUB-LOCATIONS (2026-12-16) ----------
+  // One-level subdivisions of a stock location. Master data ONLY: nothing in
+  // stock, sales, purchases or production references them (yet). Add/edit
+  // only — no delete (user decision). Rules: the parent must exist, a
+  // sub-location never moves to another parent, and name/code are unique
+  // (case-insensitive) WITHIN the parent.
+
+  public getSubLocations(): ItemSubLocation[] {
+    return this.data.subLocations || [];
+  }
+
+  private assertSubLocationUnique(locationId: string, name: string, code: string | undefined, selfId?: string): void {
+    const siblings = (this.data.subLocations || []).filter((s) => s.locationId === locationId && s.id !== selfId);
+    const parentName = this.data.locations.find((l) => l.id === locationId)?.name || 'this location';
+    if (siblings.some((s) => s.name.trim().toLowerCase() === name.toLowerCase())) {
+      throw new Error(`A sub-location named "${name}" already exists under ${parentName}.`);
+    }
+    if (code && siblings.some((s) => (s.code || '').toUpperCase() === code)) {
+      throw new Error(`Sub-location code "${code}" is already used under ${parentName}.`);
+    }
+  }
+
+  // ---------- ISSUES (2026-12-16, revised) ----------
+  // An issue MOVES product stock OUT of a location into one of its
+  // sub-locations: one 'issue_out' ledger row through adjustItemStock (FIFO
+  // outward, the location keeps only the remaining stock). Issued stock comes
+  // back through RETURNS — partial and logged, each an 'issue_return' inward
+  // row into the SAME location at the rate the issue consumed. Qty is locked
+  // after issue (sub-location / date / notes editable). Never deleted.
+
+  /** The item's current stock at a location (FK first, then legacy name
+   *  match); undefined when the item is not stocked there at all. */
+  private locationStockOf(item: Item, locationId: string): number | undefined {
+    const buckets = item.locations || [];
+    const locName = (this.data.locations || []).find((l) => l.id === locationId)?.name?.trim().toLowerCase();
+    const bucket =
+      buckets.find((b) => b.locationId === locationId) ||
+      (locName ? buckets.find((b) => !b.locationId && (b.locationName || '').trim().toLowerCase() === locName) : undefined);
+    return bucket ? Number(bucket.currentStock) || 0 : undefined;
+  }
+
+  /** Next serial for a `<PREFIX>-<year>-NNNN` series (`taken` = numbers
+   *  minted earlier in the same batch). */
+  private nextSeriesNumber(prefixBase: string, existing: string[], taken: Set<string> = new Set()): string {
+    const prefix = `${prefixBase}-${new Date().getFullYear()}-`;
+    let max = 0;
+    for (const num of [...existing, ...taken]) {
+      if (!String(num || '').startsWith(prefix)) continue;
+      const n = parseInt(String(num).slice(prefix.length), 10);
+      if (Number.isFinite(n) && n > max) max = n;
+    }
+    return `${prefix}${String(max + 1).padStart(4, '0')}`;
+  }
+
+  private returnsOfIssue(issueId: string): ItemIssueReturn[] {
+    return (this.data.issueReturns || []).filter((r) => r.issueId === issueId);
+  }
+
+  private consumptionsOfIssue(issueId: string): ItemIssueConsumption[] {
+    return (this.data.issueConsumptions || []).filter((c) => c.issueId === issueId);
+  }
+
+  private hydrateIssue(issue: ItemIssue): ItemIssue {
+    const item = this.findItemRaw(issue.itemId);
+    const sub = (this.data.subLocations || []).find((s) => s.id === issue.subLocationId);
+    const unitId = item?.unitId;
+    const returns = this.returnsOfIssue(issue.id);
+    const consumptions = this.consumptionsOfIssue(issue.id);
+    const returnedQuantity = Math.round(returns.reduce((sum, r) => sum + (Number(r.quantity) || 0), 0) * 1000) / 1000;
+    // MARK CONSUMED (2026-12-17): used-up qty leaves the outstanding forever —
+    // outstanding = issued − returned − consumed (consumed can never return).
+    const consumedQuantity = Math.round(consumptions.reduce((sum, c) => sum + (Number(c.quantity) || 0), 0) * 1000) / 1000;
+    const outstandingQuantity = Math.round(((Number(issue.quantity) || 0) - returnedQuantity - consumedQuantity) * 1000) / 1000;
+    const status: ItemIssue['status'] =
+      returnedQuantity <= 0 && consumedQuantity <= 0
+        ? 'issued'
+        : outstandingQuantity <= 1e-9
+          ? consumedQuantity > 0 ? 'consumed' : 'returned'
+          : 'partly_returned';
+    return {
+      ...issue,
+      itemName: item?.name,
+      itemCode: item?.code,
+      unit: unitId ? this.data.units.find((u) => u.id === unitId)?.code || item?.unit : item?.unit,
+      locationName: this.data.locations.find((l) => l.id === issue.locationId)?.name,
+      subLocationName: sub?.name,
+      subLocationCode: sub?.code,
+      returnedQuantity,
+      consumedQuantity,
+      outstandingQuantity,
+      status,
+      returns: returns.map((r) => ({ ...r })),
+      consumptions: consumptions.map((c) => ({ ...c })),
+    };
+  }
+
+  public getIssues(): ItemIssue[] {
+    return (this.data.issues || []).map((i) => this.hydrateIssue(i));
+  }
+
+  /** Row validation for a NEW issue. `alreadyClaimed` = qty claimed by
+   *  EARLIER rows of the same batch at the same (item, location). */
+  private validateIssueRow(
+    row: { itemId?: string; locationId?: string; subLocationId?: string; quantity?: any; date?: string },
+    label: string,
+    alreadyClaimed = 0
+  ): { item: Item; quantity: number } {
+    const item = row.itemId ? this.findItemRaw(row.itemId) : undefined;
+    if (!item) throw new Error(`${label}: select an item.`);
+    if (item.type !== 'product') {
+      throw new Error(`${label}: "${item.name}" is not a stocked product — only product stock can be issued.`);
+    }
+    const location = row.locationId ? this.data.locations.find((l) => l.id === row.locationId) : undefined;
+    if (!location) throw new Error(`${label}: select the location the stock is issued from.`);
+    const sub = row.subLocationId ? (this.data.subLocations || []).find((s) => s.id === row.subLocationId) : undefined;
+    if (!sub) throw new Error(`${label}: select a sub-location.`);
+    if (sub.locationId !== location.id) {
+      throw new Error(`${label}: sub-location "${sub.name}" does not belong to ${location.name}.`);
+    }
+    const quantity = Number(row.quantity);
+    if (!Number.isFinite(quantity) || quantity <= 0) throw new Error(`${label}: quantity must be more than zero.`);
+    if (!row.date) throw new Error(`${label}: date is required.`);
+    const stock = this.locationStockOf(item, location.id);
+    if (stock === undefined) throw new Error(`${label}: "${item.name}" is not stocked at ${location.name}.`);
+    const available = stock - alreadyClaimed;
+    if (quantity > available + 1e-9) {
+      throw new Error(`${label}: only ${Math.max(0, available).toLocaleString('en-IN')} ${item.unit || ''} of "${item.name}" is in stock at ${location.name} — cannot issue ${quantity.toLocaleString('en-IN')}.`);
+    }
+    return { item, quantity };
+  }
+
+  /** Create one issue entry PER ROW, each posting its 'issue_out' ledger
+   *  row. All rows validate before anything is written (a failing row aborts
+   *  the batch untouched). */
+  public createIssues(rows: Array<Partial<ItemIssue>>, actorId?: string): ItemIssue[] {
+    if (!Array.isArray(rows) || rows.length === 0) throw new Error('Add at least one row to issue.');
+    const claimed = new Map<string, number>();
+    const validated = rows.map((row, idx) => {
+      const key = `${row.itemId}|${row.locationId}`;
+      const { item, quantity } = this.validateIssueRow(row, `Row ${idx + 1}`, claimed.get(key) || 0);
+      claimed.set(key, (claimed.get(key) || 0) + quantity);
+      return { row, item, quantity };
+    });
+    const now = new Date().toISOString();
+    const minted = new Set<string>();
+    const existingNumbers = (this.data.issues || []).map((i) => i.issueNumber);
+    const created: ItemIssue[] = validated.map(({ row, item, quantity }) => {
+      const issueNumber = this.nextSeriesNumber('ISS', existingNumbers, minted);
+      minted.add(issueNumber);
+      const location = this.data.locations.find((l) => l.id === row.locationId)!;
+      const sub = (this.data.subLocations || []).find((s) => s.id === row.subLocationId)!;
+      const issue: ItemIssue = {
+        id: `iss-${this.nextLedgerMs()}-${Math.random().toString(36).slice(2, 6)}`,
+        issueNumber,
+        itemId: item.id,
+        locationId: location.id,
+        subLocationId: sub.id,
+        quantity,
+        date: row.date!,
+        notes: row.notes ? String(row.notes).trim() || undefined : undefined,
+        createdAt: now,
+        updatedAt: now,
+        createdById: actorId,
+        updatedById: actorId,
+      };
+      // The stock leaves the location (FIFO outward; the ledger row records
+      // the blended rate it consumed — the return re-enters at that rate).
+      this.adjustItemStock(
+        item.id,
+        -quantity,
+        'issue_out',
+        issueNumber,
+        `Issued to sub-location ${sub.name} (${location.name})${issue.notes ? ` — ${issue.notes}` : ''}`,
+        location.name,
+        undefined,
+        undefined,
+        issue.id,
+        actorId
+      );
+      (this.data.issues = this.data.issues || []).unshift(issue);
+      this.logAudit('CREATE', 'ISSUE', issue.id, `Issued ${quantity} ${item.unit || ''} of ${item.name} from ${location.name} to ${sub.name} (${issueNumber})`);
+      liveSyncIssue(issue);
+      return issue;
+    });
+    this.save();
+    return created.map((i) => this.hydrateIssue(i));
+  }
+
+  /** Edit an issue: sub-location (same location), date, notes. Qty is
+   *  LOCKED once the stock moved — use a return to bring stock back, or a
+   *  new issue to send more. Item and location are fixed. */
+  public updateIssue(id: string, updates: Partial<ItemIssue>, actorId?: string): ItemIssue | null {
+    const list = this.data.issues || [];
+    const idx = list.findIndex((i) => i.id === id);
+    if (idx === -1) return null;
+    const existing = list[idx];
+    if (updates.itemId !== undefined && updates.itemId !== existing.itemId) {
+      throw new Error('The item of an issue cannot be changed — record a new issue instead.');
+    }
+    if (updates.locationId !== undefined && updates.locationId !== existing.locationId) {
+      throw new Error('The location of an issue cannot be changed — record a new issue instead.');
+    }
+    if (updates.quantity !== undefined && Number(updates.quantity) !== Number(existing.quantity)) {
+      throw new Error('The issued quantity cannot be changed — use Return to bring stock back, or record a new issue for more.');
+    }
+    const subLocationId = updates.subLocationId ?? existing.subLocationId;
+    const sub = (this.data.subLocations || []).find((s) => s.id === subLocationId);
+    if (!sub) throw new Error('Select a sub-location.');
+    if (sub.locationId !== existing.locationId) {
+      const locName = this.data.locations.find((l) => l.id === existing.locationId)?.name || 'the issue location';
+      throw new Error(`Sub-location "${sub.name}" does not belong to ${locName}.`);
+    }
+    const date = updates.date ?? existing.date;
+    if (!date) throw new Error('Date is required.');
+    const next: ItemIssue = {
+      ...existing,
+      subLocationId,
+      date,
+      notes: updates.notes !== undefined ? (String(updates.notes || '').trim() || undefined) : existing.notes,
+      updatedAt: new Date().toISOString(),
+      ...(actorId ? { updatedById: actorId } : {}),
+    };
+    list[idx] = next;
+    this.logAudit('UPDATE', 'ISSUE', id, `Updated issue ${existing.issueNumber}`);
+    this.save();
+    liveSyncIssue(next);
+    return this.hydrateIssue(next);
+  }
+
+  /** RETURN issued stock back into the issue's location — any qty up to the
+   *  outstanding (partial returns allowed, each logged). Posts an
+   *  'issue_return' inward ledger row at the rate the issue consumed. */
+  public returnIssue(id: string, data: { quantity?: any; date?: string; notes?: string }, actorId?: string): ItemIssue | null {
+    const issue = (this.data.issues || []).find((i) => i.id === id);
+    if (!issue) return null;
+    const hydrated = this.hydrateIssue(issue);
+    const outstanding = hydrated.outstandingQuantity || 0;
+    const quantity = Number(data.quantity);
+    if (!Number.isFinite(quantity) || quantity <= 0) throw new Error('Return quantity must be more than zero.');
+    if (quantity > outstanding + 1e-9) {
+      throw new Error(`Only ${Math.max(0, outstanding).toLocaleString('en-IN')} ${hydrated.unit || ''} of issue ${issue.issueNumber} is still out — cannot return ${quantity.toLocaleString('en-IN')}.`);
+    }
+    if (!data.date) throw new Error('Return date is required.');
+    const item = this.findItemRaw(issue.itemId);
+    if (!item) throw new Error('The issued item no longer exists — the return cannot be posted.');
+    const location = this.data.locations.find((l) => l.id === issue.locationId);
+    if (!location) throw new Error('The issue location no longer exists — the return cannot be posted.');
+    // Re-enter at the FIFO rate the issue actually consumed (same rule as
+    // dispatch reversals) — the returned qty keeps its original cost.
+    const outRow = (this.data.stockMovements || []).find((m) => m.referenceId === issue.id && m.type === 'issue_out');
+    const returnRate = outRow && Number(outRow.rate) > 0 ? Number(outRow.rate) : undefined;
+    const ret: ItemIssueReturn = {
+      id: `isr-${this.nextLedgerMs()}-${Math.random().toString(36).slice(2, 6)}`,
+      returnNumber: this.nextSeriesNumber('ISR', (this.data.issueReturns || []).map((r) => r.returnNumber)),
+      issueId: issue.id,
+      quantity,
+      date: data.date,
+      notes: data.notes ? String(data.notes).trim() || undefined : undefined,
+      createdAt: new Date().toISOString(),
+      createdById: actorId,
+    };
+    this.adjustItemStock(
+      item.id,
+      quantity,
+      'issue_return',
+      ret.returnNumber,
+      `Returned from sub-location ${hydrated.subLocationName || ''} against ${issue.issueNumber}${ret.notes ? ` — ${ret.notes}` : ''}`,
+      location.name,
+      undefined,
+      returnRate,
+      issue.id,
+      actorId
+    );
+    (this.data.issueReturns = this.data.issueReturns || []).push(ret);
+    issue.updatedAt = ret.createdAt;
+    if (actorId) issue.updatedById = actorId;
+    this.logAudit('CREATE', 'ISSUE_RETURN', ret.id, `Returned ${quantity} ${item.unit || ''} of ${item.name} to ${location.name} (${ret.returnNumber} against ${issue.issueNumber})`);
+    this.save();
+    liveSyncIssueReturn(ret);
+    liveSyncIssue(issue);
+    return this.hydrateIssue(issue);
+  }
+
+  /** MARK CONSUMED (2026-12-17): issued stock that was USED UP (diesel burned
+   *  in a generator, …). The consumed qty leaves the outstanding balance
+   *  forever — it can never be returned to the location. BOOKS-ONLY: the
+   *  location stock already left at issue time (the 'issue_out' ledger row),
+   *  so no extra movement posts — the consumption entry is the record. One
+   *  entry per consume action (ISC-YYYY-NNNN), partial consumes allowed. */
+  public consumeIssue(id: string, data: { quantity?: any; date?: string; notes?: string }, actorId?: string): ItemIssue | null {
+    const issue = (this.data.issues || []).find((i) => i.id === id);
+    if (!issue) return null;
+    const hydrated = this.hydrateIssue(issue);
+    const outstanding = hydrated.outstandingQuantity || 0;
+    const quantity = Number(data.quantity);
+    if (!Number.isFinite(quantity) || quantity <= 0) throw new Error('Consumed quantity must be more than zero.');
+    if (quantity > outstanding + 1e-9) {
+      throw new Error(`Only ${Math.max(0, outstanding).toLocaleString('en-IN')} ${hydrated.unit || ''} of issue ${issue.issueNumber} is still out — cannot mark ${quantity.toLocaleString('en-IN')} consumed.`);
+    }
+    if (!data.date) throw new Error('Consumption date is required.');
+    const item = this.findItemRaw(issue.itemId);
+    if (!item) throw new Error('The issued item no longer exists — the consumption cannot be recorded.');
+    const sub = (this.data.subLocations || []).find((s) => s.id === issue.subLocationId);
+    const con: ItemIssueConsumption = {
+      id: `isc-${this.nextLedgerMs()}-${Math.random().toString(36).slice(2, 6)}`,
+      consumptionNumber: this.nextSeriesNumber('ISC', (this.data.issueConsumptions || []).map((c) => c.consumptionNumber)),
+      issueId: issue.id,
+      quantity,
+      date: data.date,
+      notes: data.notes ? String(data.notes).trim() || undefined : undefined,
+      createdAt: new Date().toISOString(),
+      createdById: actorId,
+    };
+    (this.data.issueConsumptions = this.data.issueConsumptions || []).push(con);
+    issue.updatedAt = con.createdAt;
+    if (actorId) issue.updatedById = actorId;
+    this.logAudit('CREATE', 'ISSUE_CONSUMPTION', con.id, `Marked ${quantity} ${hydrated.unit || ''} of ${item.name} consumed from ${sub?.name || 'sub-location'} (${con.consumptionNumber} against ${issue.issueNumber}) — not returnable`);
+    this.save();
+    liveSyncIssueConsumption(con);
+    liveSyncIssue(issue);
+    return this.hydrateIssue(issue);
+  }
+
+  public createSubLocation(data: Partial<ItemSubLocation>, actorId?: string): ItemSubLocation {
+    const locationId = String(data.locationId || '').trim();
+    if (!locationId || !this.data.locations.some((l) => l.id === locationId)) {
+      throw new Error('Parent location not found — pick an existing location for the sub-location.');
+    }
+    const name = String(data.name || '').trim();
+    if (!name) throw new Error('Sub-location name is required.');
+    const code = String(data.code || '').trim().toUpperCase() || undefined;
+    this.assertSubLocationUnique(locationId, name, code);
+    const now = new Date().toISOString();
+    const sub: ItemSubLocation = {
+      // Server mints the id (a client-supplied optimistic id is ignored)
+      id: `subloc-${this.nextLedgerMs()}-${Math.random().toString(36).slice(2, 6)}`,
+      locationId,
+      name,
+      code,
+      createdAt: now,
+      updatedAt: now,
+      createdById: actorId,
+      updatedById: actorId,
+    };
+    (this.data.subLocations = this.data.subLocations || []).push(sub);
+    this.logAudit('CREATE', 'SUB_LOCATION', sub.id, `Created sub-location "${name}" under location ${locationId}`);
+    this.save();
+    liveSyncSubLocation(sub);
+    return sub;
+  }
+
+  public updateSubLocation(id: string, updates: Partial<ItemSubLocation>, actorId?: string): ItemSubLocation | null {
+    const list = this.data.subLocations || [];
+    const idx = list.findIndex((s) => s.id === id);
+    if (idx === -1) return null;
+    const existing = list[idx];
+    if (updates.locationId !== undefined && updates.locationId !== existing.locationId) {
+      throw new Error('A sub-location cannot be moved to a different location.');
+    }
+    const name = updates.name !== undefined ? String(updates.name).trim() : existing.name;
+    if (!name) throw new Error('Sub-location name is required.');
+    const code = updates.code !== undefined
+      ? (String(updates.code || '').trim().toUpperCase() || undefined)
+      : existing.code;
+    this.assertSubLocationUnique(existing.locationId, name, code, id);
+    const next: ItemSubLocation = {
+      ...existing,
+      name,
+      code,
+      updatedAt: new Date().toISOString(),
+      ...(actorId ? { updatedById: actorId } : {}),
+    };
+    list[idx] = next;
+    this.logAudit('UPDATE', 'SUB_LOCATION', id, `Updated sub-location "${name}"`);
+    this.save();
+    liveSyncSubLocation(next);
+    return next;
+  }
+
   public createLocation(loc: Partial<ItemLocation>, actorId?: string): ItemLocation {
     const newId = loc.id || `loc-${Date.now()}`;
     const existingIdx = this.data.locations.findIndex((l) => l.id === newId);
@@ -1600,6 +2121,14 @@ class ServerLocalDatabase {
     }
     this.save();
     liveSyncLocation(newLoc);
+    // PRE-CREATED LOCATION PARTY (2026-12-16): the new location's internal
+    // party exists from day one (the books' face of the location, ready for
+    // its first transfer sale — nothing lazy anymore)
+    try {
+      this.findOrCreateInternalPartyForLocation(newLoc.id, actorId);
+    } catch (e: any) {
+      console.warn(`[DB] Could not pre-create the internal party for location "${newLoc.name}":`, e.message);
+    }
     return newLoc;
   }
 
@@ -1612,6 +2141,16 @@ class ServerLocalDatabase {
     delete (updates as any).createdById;
     delete (updates as any).createdByName;
     this.data.locations[idx] = { ...this.data.locations[idx], ...updates, id, ...(actorId ? { updatedById: actorId } : {}) };
+    // INTERNAL LOCATION PARTY: a location rename propagates to the party that
+    // represents it in the books — the party's name IS the location's name
+    // (no prefix; 2026-12-16 user directive)
+    const internalParty = this.findInternalPartyForLocation(id);
+    if (internalParty) {
+      const expectedName = this.data.locations[idx].name;
+      if (internalParty.name !== expectedName) {
+        this.updateParty(internalParty.id, { name: expectedName }, actorId);
+      }
+    }
     this.save();
     liveSyncLocation(this.data.locations[idx]);
     return this.data.locations[idx];
@@ -1621,7 +2160,31 @@ class ServerLocalDatabase {
     const idx = this.data.locations.findIndex((l) => l.id === id);
     if (idx === -1) return false;
     const loc = this.data.locations[idx];
+    // INTERNAL TRANSFERS reference the location by FK (soldToLocationId on
+    // the sale, sourceSaleId GRNs): deleting it would orphan live transfer
+    // documents — the location stays until its transfers are cancelled.
+    const hasTransfers = (this.data.sales || []).some((s) => s.soldToLocationId === id && s.status !== 'deleted');
+    if (hasTransfers) {
+      throw new Error(`Location "${loc.name}" has location-transfer sales recorded against it and cannot be deleted (cancel those sales first).`);
+    }
+    // SUB-LOCATIONS (2026-12-16) are add/edit only — a parent carrying them
+    // is kept rather than leaving orphaned sub-location rows behind.
+    const subCount = (this.data.subLocations || []).filter((s) => s.locationId === id).length;
+    if (subCount > 0) {
+      throw new Error(`Location "${loc.name}" has ${subCount} sub-location(s) and cannot be deleted.`);
+    }
     this.data.locations.splice(idx, 1);
+    // The location is gone (no live transfers guarded above) — its internal
+    // party retires with it: deactivated, kept as a books-only record
+    const retiringParty = this.findInternalPartyForLocation(id);
+    if (retiringParty?.isActive) {
+      try {
+        this.updateParty(retiringParty.id, { isActive: false }, undefined);
+        this.logAudit('UPDATE', 'PARTY', retiringParty.id, `Internal location party of "${loc.name}" deactivated (location deleted)`);
+      } catch (e: any) {
+        console.warn('[DB] Could not retire the internal location party:', e.message);
+      }
+    }
 
     // Clean up items pointing to this deleted location
     const fallbackLocName = this.data.locations.length > 0 ? this.data.locations[0].name : '';
@@ -2492,6 +3055,10 @@ class ServerLocalDatabase {
     return {
       ...sale,
       partyName: party ? (party.tradeName || party.name) : undefined,
+      // SALE TO A LOCATION view field (JOIN item_locations — renames propagate)
+      soldToLocationName: sale.soldToLocationId
+        ? this.data.locations.find((l) => l.id === sale.soldToLocationId)?.name
+        : undefined,
       items,
       stages,
       // Dispatch attachment hydration (Golden Rule §2): vehicle number + the
@@ -2558,6 +3125,11 @@ class ServerLocalDatabase {
     return {
       ...purchase,
       partyName: party ? (party.tradeName || party.name) : undefined,
+      // INTERNAL TRANSFER GRN view field (JOIN sales_orders — the RST number
+      // of the sale that auto-issued this GRN; renames/renumbering propagate)
+      sourceSaleNumber: purchase.sourceSaleId
+        ? (this.data.sales || []).find((s) => s.id === purchase.sourceSaleId)?.saleNumber
+        : undefined,
       items,
       stages: [...(purchase.stages || [])],
       // Legacy derive: pre-flow rows have no settlementType — a settlement
@@ -3299,6 +3871,67 @@ class ServerLocalDatabase {
     return sale ? this.hydrateSale(sale) : undefined;
   }
 
+  /** SALE TO A LOCATION (2026-12-16, party split): mints the transfer's
+   *  internal GRN for ONE source location — the SOURCE location's party is
+   *  the VENDOR (the goods leave that party's stock), the sale's party
+   *  (the destination location) receives the stock INTO its location
+   *  (items.locationId = destination FK), and the lines mirror the sale's
+   *  same rate/GST (statutory snapshot). Settlement 'credit' books the
+   *  payable voucher on the source party — together with the sale's
+   *  receivable on the destination party, the transfer is traceable on BOTH
+   *  location ledgers. A sale whose lines leave several locations gets one
+   *  GRN per source location. Immutable from the Purchases module — it
+   *  follows its sale (sourceSaleId FK) for its whole life. */
+  private mintInternalTransferGrn(
+    sale: Sale,
+    sourceLocationId: string,
+    destinationLocationId: string,
+    actorId?: string
+  ): Purchase {
+    const sourceLocation = this.data.locations.find((l) => l.id === sourceLocationId);
+    const destinationLocation = this.data.locations.find((l) => l.id === destinationLocationId);
+    const sourceParty = this.findOrCreateInternalPartyForLocation(sourceLocationId, actorId);
+    const grnNumber = this.nextInternalGrnNumber();
+    return this.createPurchase(
+      {
+        purchaseNumber: grnNumber,
+        partyId: sourceParty.id,
+        date: sale.date,
+        notes: `Internal transfer GRN — auto-issued by sale ${sale.saleNumber} (goods supplied from ${sourceLocation?.name || 'location'} to ${destinationLocation?.name || 'location'})`,
+        isInternal: true,
+        sourceSaleId: sale.id,
+        items: (sale.items || [])
+          .filter((li) => li.locationId === sourceLocationId)
+          .map((li) => ({
+            itemId: li.itemId,
+            quantity: Number(li.quantity) || 0,
+            rate: Number(li.rate) || 0,
+            gstRate: li.gstRate ?? this.findItemRaw(li.itemId)?.taxRateGst ?? 0,
+            locationId: destinationLocationId, // FK item_locations — received INTO the destination
+            receivedQuantity: Number(li.quantity) || 0, // the GRN receives everything at once
+            itemNotes: li.itemNotes,
+          })),
+        stage: {
+          stageType: 'goods_receipt',
+          stageNumber: grnNumber,
+          date: sale.date,
+          updateInventory: true,
+          settlementType: 'credit',
+        } as any,
+      },
+      actorId
+    );
+  }
+
+  /** Every internal GRN a sale auto-issued (scan by the sourceSaleId FK —
+   *  a multi-source sale carries one GRN per source location). */
+  private internalGrnsForSale(saleId?: string | null): Purchase[] {
+    if (!saleId) return [];
+    return (this.data.purchases || []).filter(
+      (p) => (p as any).isInternal && (p as any).sourceSaleId === saleId && p.status !== 'deleted'
+    );
+  }
+
   public createSale(data: any, actorId?: string): Sale {
     const saleId = data.id || `sale-${this.nextLedgerMs()}-${Math.random().toString(36).slice(2, 8)}`;
     const now = new Date().toISOString();
@@ -3310,6 +3943,30 @@ class ServerLocalDatabase {
       date: data.date,
     };
     const firstStageType = stageInput.stageType || 'sales_order';
+
+    // ---------- SALE TO A LOCATION (2026-12-15, internal transfer) ----------
+    // A sale booked to a stock location moves the goods BETWEEN two of the
+    // company's own locations (line location → soldToLocationId): the buying
+    // location is the customer via its internal location party, the transfer
+    // is ALWAYS on credit, and this method auto-issues the location's GRN
+    // (purchase + goods_receipt) right after the sale books.
+    const soldToLocationId = (data as any).soldToLocationId ? String((data as any).soldToLocationId) : undefined;
+    let partyId = data.partyId;
+    if (soldToLocationId) {
+      if (firstStageType !== 'sales_order') {
+        throw new Error('A sale to a location is an internal stock transfer — it is recorded at the Sales Order stage only (quotations/invoices to a location are not supported).');
+      }
+      if ((data.items || []).some((li: any) => li.produceDirect)) {
+        throw new Error('Produce & sell directly is not available on a sale to a location — record those lines as a normal party sale.');
+      }
+      const assetLines = (data.items || []).filter((li: any) => this.findItemRaw(li.itemId)?.type === 'asset');
+      if (assetLines.length > 0) {
+        const nm = assetLines[0]?.itemId ? ((this.findItemRaw(assetLines[0].itemId)?.name) || 'A trackable item') : 'A trackable item';
+        throw new Error(`${nm} is a serial-tracked item — trackable stock cannot be transferred to a location (record it as a normal party sale).`);
+      }
+      const internalParty = this.findOrCreateInternalPartyForLocation(soldToLocationId, actorId);
+      partyId = internalParty.id;
+    }
     let masterNumber = data.saleNumber || stageInput.stageNumber || '';
     // RST minting: a sales_order master without a number gets the next
     // simple serial (quotation/invoice-first sales keep the client's QUO-/INV-…)
@@ -3328,6 +3985,22 @@ class ServerLocalDatabase {
     // sales_order / invoice — a new sale may start at any of the three).
     const firstStageId = `sos-${saleId}-${Math.random().toString(36).slice(2, 8)}`;
     const items = this.normalizeSaleItemLines(saleId, data.items || [], firstStageId);
+    // ---------- SALE TO A LOCATION — line guards (BEFORE any stock moves) ----------
+    // A transfer needs two distinct buckets, and every line must leave a
+    // SOURCE bucket. A validation throw here must abort a sale untouched —
+    // nothing has applied stock yet.
+    if (soldToLocationId) {
+      const selfTransfer = items.find((li) => li.locationId === soldToLocationId);
+      if (selfTransfer) {
+        const nm = this.findItemRaw(selfTransfer.itemId)?.name || 'This item';
+        throw new Error(`${nm}: the source and destination locations are the same — a sale to a location must move stock BETWEEN two different locations.`);
+      }
+      const missingSource = items.find((li) => !li.locationId);
+      if (missingSource) {
+        const nm = this.findItemRaw(missingSource.itemId)?.name || 'This item';
+        throw new Error(`${nm}: select the source location the transfer leaves FROM (the GRN receives it into "${this.data.locations.find((l) => l.id === soldToLocationId)?.name}").`);
+      }
+    }
     const total = this.computeStageTotals(items, transportCharges, data.freightGstRate || 0);
     const firstStage: SalesOrderStage = {
       id: firstStageId,
@@ -3346,7 +4019,9 @@ class ServerLocalDatabase {
     const sale: Sale = {
       id: saleId,
       saleNumber: masterNumber,
-      partyId: data.partyId,
+      // For a LOCATION sale this is the internal location party (resolved
+      // above); a normal sale keeps the client's partyId untouched (party lock).
+      partyId,
       date: data.date || now.split('T')[0],
       status: 'pending',
       notes: data.notes,
@@ -3368,6 +4043,9 @@ class ServerLocalDatabase {
       freightGstRate: Number((data as any).freightGstRate) > 0 ? Number((data as any).freightGstRate) : undefined,
       // Consolidated-invoice membership — server-managed flag (createSaleInvoice)
       isInvoiced: false,
+      // SALE TO A LOCATION (internal transfer) — the FK that distinguishes the
+      // transfer (undefined on every normal party sale)
+      soldToLocationId,
       inventoryApplied: false,
       cashApplied: false,
       items,
@@ -3400,6 +4078,27 @@ class ServerLocalDatabase {
     } else if (stageInput.updateCash) {
       this.logAudit('DISPATCH', 'SALE_CASH', saleId, `Cash application requested at ${firstStage.stageType} stage — applies at the sales-order stage`);
     }
+
+    // ---------- SALE TO A LOCATION — auto-issued internal GRNs ----------
+    // Party split (2026-12-16): the sale's party is the DESTINATION location
+    // (receivable books there) while the GRN's vendor is the SOURCE location
+    // (payable books there). The dispatch already left the source buckets;
+    // each GRN receives its share INTO the destination. One GRN per source
+    // location (a purchase master has one vendor — a sale whose lines leave
+    // several locations mints several GRNs).
+    if (soldToLocationId && firstStageType === 'sales_order') {
+      const sourceLocationIds = Array.from(
+        new Set((sale.items || []).map((li) => li.locationId).filter(Boolean) as string[])
+      ).filter(Boolean);
+      const mintedIds: string[] = [];
+      for (const sourceLocationId of sourceLocationIds) {
+        const grn = this.mintInternalTransferGrn(sale, sourceLocationId, soldToLocationId, actorId);
+        mintedIds.push(grn.id);
+        this.logAudit('CREATE', 'SALE', saleId, `Location transfer recorded — GRN ${grn.purchaseNumber} issued for source location (sale ${sale.saleNumber}); goods received at destination`);
+      }
+      sale.internalPurchaseId = mintedIds[0]; // first GRN (compat FK; cascades scan by sourceSaleId)
+      sale.updatedAt = new Date().toISOString();
+    }
     sale.status = this.computeSalesStatus(sale);
     // DONE-BY AUDIT (2026-11-21): the session user who registered the sale
     sale.createdById = actorId || (data as any).createdById;
@@ -3418,10 +4117,90 @@ class ServerLocalDatabase {
     return this.hydrateSale(sale);
   }
 
+  /** SALE TO A LOCATION (edit reconciliation, 2026-12-16): the internal GRNs
+   *  mirror the sale's CURRENT line set — grouped BY SOURCE location (the
+   *  GRN's vendor party), each received INTO the destination. Existing GRNs
+   *  whose source still has lines reconcile (updatePurchase's own inventory
+   *  compensation + payable voucher resize + a stage-total refresh); GRNs
+   *  whose source emptied are deleted; new sources mint fresh GRNs. */
+  private syncInternalPurchasesWithSale(sale: Sale, actorId?: string): void {
+    const existing = this.internalGrnsForSale(sale.id);
+    // The edited line set grouped by its source location (the vendor of the
+    // GRN that will carry it)
+    const linesBySource = new Map<string, typeof sale.items>();
+    for (const li of sale.items || []) {
+      if (!li.locationId) continue;
+      const list = linesBySource.get(li.locationId) || [];
+      list.push(li);
+      linesBySource.set(li.locationId, list);
+    }
+
+    for (const grn of existing) {
+      const sourceParty = (this.data.parties || []).find((p) => p.id === grn.partyId);
+      const grnSource = (sourceParty as any)?.internalLocationId as string | undefined;
+      const lines = grnSource ? linesBySource.get(grnSource) : undefined;
+      if (!lines || lines.length === 0) {
+        // The GRN's source location no longer supplies any line — it goes
+        // away with the edit (inward reversal + payable voucher un-book).
+        this.deletePurchase(grn.id, actorId, { internalTransferSync: true });
+        this.logAudit('DELETE', 'PURCHASE', grn.id, `Internal GRN ${grn.purchaseNumber} removed on sale edit ${sale.saleNumber} (source location emptied)`);
+        continue;
+      }
+      this.updatePurchase(
+        grn.id,
+        {
+          date: sale.date,
+          items: lines.map((li) => ({
+            itemId: li.itemId,
+            quantity: Number(li.quantity) || 0,
+            rate: Number(li.rate) || 0,
+            gstRate: (li as any).gstRate ?? this.findItemRaw(li.itemId)?.taxRateGst ?? 0,
+            locationId: sale.soldToLocationId, // received INTO the destination
+            receivedQuantity: Number(li.quantity) || 0,
+            itemNotes: li.itemNotes,
+          })) as any, // line-input shape (updatePurchase re-normalizes with FKs)
+        },
+        { internalTransferSync: true },
+        actorId
+      );
+      // updatePurchase's edit path resizes the vouchers but leaves the stage
+      // rows alone — the GRN's goods-receipt document total is re-derived
+      // HERE from the mirrored (received-based) lines (§2 numeric snapshots).
+      const refreshed = (this.data.purchases || []).find((p) => p.id === grn.id);
+      const latestStage = refreshed && refreshed.stages?.length
+        ? refreshed.stages[refreshed.stages.length - 1]
+        : undefined;
+      if (refreshed && latestStage && latestStage.stageType === 'goods_receipt') {
+        const totals = this.computeReceivedStageTotals(refreshed.items || []);
+        latestStage.subtotal = totals.subtotal;
+        latestStage.taxAmount = totals.taxAmount;
+        latestStage.totalAmount = totals.totalAmount;
+        refreshed.updatedAt = new Date().toISOString();
+        if (actorId) refreshed.updatedById = actorId;
+        this.save();
+        this.syncPurchaseToMysql(refreshed);
+      }
+      // Consumed: don't re-mint this source below
+      linesBySource.delete(grnSource!);
+      this.logAudit('UPDATE', 'PURCHASE', grn.id, `Internal GRN ${grn.purchaseNumber} reconciled with edited sale ${sale.saleNumber}`);
+    }
+    // Sources WITHOUT an existing GRN (new source buckets after the edit)
+    for (const [sourceLocationId, lines] of linesBySource) {
+      if (!lines || lines.length === 0) continue;
+      const grn = this.mintInternalTransferGrn(sale, sourceLocationId, sale.soldToLocationId!, actorId);
+      this.logAudit('CREATE', 'PURCHASE', grn.id, `Internal GRN ${grn.purchaseNumber} minted on sale edit ${sale.saleNumber} (new source location)`);
+    }
+    // Keep the compat FK pointing at a live GRN when one exists
+    const live = this.internalGrnsForSale(sale.id);
+    if (sale.internalPurchaseId && !live.some((p) => p.id === sale.internalPurchaseId)) {
+      (sale as any).internalPurchaseId = live[0]?.id;
+    }
+  }
+
   public updateSale(
     id: string,
     updates: Partial<Sale> & { items?: SalesOrderItemInput[]; updateInventory?: boolean },
-    opts: { skipMysqlSync?: boolean; redateCurrentStage?: boolean } = {},
+    opts: { skipMysqlSync?: boolean; redateCurrentStage?: boolean; internalTransferSync?: boolean } = {},
     actorId?: string
   ): Sale | null {
     const index = (this.data.sales || []).findIndex((s) => s.id === id);
@@ -3444,12 +4223,20 @@ class ServerLocalDatabase {
     }
     const wasCancelled = existing.status === 'cancelled';
 
+
     // Master-level fields (stages stay intact; items branch below scopes rows)
     // PARTY LOCK: the sale is bound to its party at creation — edits and
     // stage issuances can never change it (user rule; the UI also disables
     // the field after creation).
     if (updates.partyId !== undefined && updates.partyId !== existing.partyId) {
       this.logAudit('UPDATE', 'SALE', id, `Party change attempt ignored on ${existing.saleNumber} — sale is party-locked`);
+    }
+    // SALE TO A LOCATION: the transfer destination is bound at creation like
+    // the party (its internal party ledger + the already-issued GRN cannot
+    // re-point mid-flight) — a later request never re-targets the transfer.
+    if ((updates as any).soldToLocationId !== undefined &&
+        (updates as any).soldToLocationId !== existing.soldToLocationId) {
+      this.logAudit('UPDATE', 'SALE', id, `Transfer-destination change attempt ignored on ${existing.saleNumber} — a location sale is bound at creation`);
     }
     existing.date = updates.date ?? existing.date;
     // ORDER DATE = STAGE DOCUMENT DATE (user rule): the stage document must
@@ -3522,6 +4309,12 @@ class ServerLocalDatabase {
         const refreshed = this.computeStageTotals(existing.items, Number(existing.transportCharges) || 0, existing.freightGstRate || 0);
         this.resizeVoucherAmounts(existing, refreshed.totalAmount, `Sale ${existing.saleNumber} edit`, 'SALE_CASH');
       }
+      // SALE TO A LOCATION: the internal GRNs mirror the edited line set —
+      // updatePurchase runs its own stock-compensation + voucher resize for
+      // the mirrored totals (the payable follows the same figures).
+      if (existing.soldToLocationId && this.internalGrnsForSale(existing.id).length > 0) {
+        this.syncInternalPurchasesWithSale(existing, actorId);
+      }
     }
 
     // One-shot inventory application rides on the master EDIT: the edit form
@@ -3576,6 +4369,17 @@ class ServerLocalDatabase {
     // their raw-material consumption reversed (runs exist only on live sales).
     if (updates.status === 'cancelled' && !wasCancelled) {
       this.removeSaleDirectRuns(existing, 'Cancellation of sale', actorId);
+    }
+    // SALE TO A LOCATION: the transfer goes WITH its sale — every internal
+    // GRN (one per source location) is cancelled in the same beat, so the
+    // stock returns to its source and the payable vouchers un-book.
+    if (updates.status === 'cancelled' && !wasCancelled && existing.soldToLocationId) {
+      for (const grnPurchase of this.internalGrnsForSale(existing.id)) {
+        if (grnPurchase.status !== 'cancelled') {
+          this.updatePurchase(grnPurchase.id, { status: 'cancelled' as any }, { internalTransferSync: true }, actorId);
+          this.logAudit('UPDATE', 'SALE', id, `Internal GRN ${grnPurchase.purchaseNumber} cancelled with sale ${existing.saleNumber} (transfer rolled back)`);
+        }
+      }
     }
     if (updates.status) existing.status = updates.status;
     existing.status = this.computeSalesStatus(existing);
@@ -3790,6 +4594,16 @@ class ServerLocalDatabase {
     }
     // Bound direct-sale runs go with the sold sale — consumption reversed.
     this.removeSaleDirectRuns(sale, 'Deletion of sale', actorId);
+    // SALE TO A LOCATION: the location's GRNs go with their sale — the inward
+    // reversals return the stock that entered the destination buckets, the
+    // payable vouchers un-book, and the GRN rows are removed (same-beat as
+    // the cancelling flow).
+    if (sale.soldToLocationId) {
+      for (const grnPurchase of this.internalGrnsForSale(sale.id)) {
+        this.deletePurchase(grnPurchase.id, actorId, { internalTransferSync: true });
+        this.logAudit('DELETE', 'SALE', id, `Internal GRN ${grnPurchase.purchaseNumber} deleted with sale ${sale.saleNumber}`);
+      }
+    }
     if (sale.invoiceVoucherId || sale.settlementVoucherId) {
       // Defensive: an invoice-stage sale is locked, so this is only reachable
       // for API-side settlement data — un-book the vouchers before deleting.
@@ -4166,6 +4980,10 @@ class ServerLocalDatabase {
       date: data.date || now.split('T')[0],
       status: 'pending',
       notes: data.notes,
+      // INTERNAL TRANSFER GRN (sale to a location): system-owned rows that
+      // mirror their sale (sourceSaleId FK) — refused any manual mutation
+      isInternal: Boolean((data as any).isInternal) || undefined,
+      sourceSaleId: (data as any).sourceSaleId || undefined,
       inventoryApplied: false,
       cashApplied: false,
       items,
@@ -4224,7 +5042,7 @@ class ServerLocalDatabase {
   public updatePurchase(
     id: string,
     updates: Partial<Purchase> & { items?: PurchaseOrderItemInput[]; updateInventory?: boolean },
-    opts: { skipMysqlSync?: boolean; redateCurrentStage?: boolean } = {},
+    opts: { skipMysqlSync?: boolean; redateCurrentStage?: boolean; internalTransferSync?: boolean } = {},
     actorId?: string
   ): Purchase | null {
     const index = (this.data.purchases || []).findIndex((p) => p.id === id);
@@ -4232,6 +5050,12 @@ class ServerLocalDatabase {
       return this.createPurchase({ ...updates, id }, actorId);
     }
     const existing = this.data.purchases[index];
+    // INTERNAL TRANSFER GRN: system-owned by its sale — the Purchases module
+    // never edits it (only the sale's own edit/cancel/delete re-syncs it).
+    if ((existing as any).isInternal && !opts.internalTransferSync) {
+      const sourceSale = (this.data.sales || []).find((s) => s.id === (existing as any).sourceSaleId);
+      throw new Error(`GRN ${existing.purchaseNumber} is an internal transfer document (auto-issued by sale ${sourceSale?.saleNumber || '—'}) and cannot be edited here — edit or cancel its sale instead.`);
+    }
     const wasCancelled = existing.status === 'cancelled';
 
     existing.partyId = updates.partyId !== undefined ? (updates.partyId || undefined) : existing.partyId;
@@ -4351,6 +5175,10 @@ class ServerLocalDatabase {
   public addPurchaseStage(id: string, stageInput: PurchaseOrderStageInput, actorId?: string): Purchase | null {
     const purchase = (this.data.purchases || []).find((p) => p.id === id);
     if (!purchase) return null;
+    if ((purchase as any).isInternal) {
+      const sourceSale = (this.data.sales || []).find((s) => s.id === (purchase as any).sourceSaleId);
+      throw new Error(`GRN ${purchase.purchaseNumber} is an internal transfer document (auto-issued by sale ${sourceSale?.saleNumber || '—'}) — it issues no further stage documents.`);
+    }
     const now = new Date().toISOString();
     const stageType = stageInput.stageType;
     // The goods-receipt document bills the ACTUAL received quantities at the
@@ -4440,10 +5268,14 @@ class ServerLocalDatabase {
     return this.hydratePurchase(purchase);
   }
 
-  public deletePurchase(id: string, actorId?: string): boolean {
+  public deletePurchase(id: string, actorId?: string, opts: { internalTransferSync?: boolean } = {}): boolean {
     const index = (this.data.purchases || []).findIndex((p) => p.id === id);
     if (index === -1) return false;
     const purchase = this.data.purchases[index];
+    if ((purchase as any).isInternal && !opts.internalTransferSync) {
+      const sourceSale = (this.data.sales || []).find((s) => s.id === (purchase as any).sourceSaleId);
+      throw new Error(`GRN ${purchase.purchaseNumber} is an internal transfer document (auto-issued by sale ${sourceSale?.saleNumber || '—'}) and cannot be deleted here — delete its sale instead.`);
+    }
     if (purchase.inventoryApplied) {
       this.unapplyPurchaseInventory(purchase, 'Deletion reversal for purchase', actorId);
       purchase.inventoryApplied = false;

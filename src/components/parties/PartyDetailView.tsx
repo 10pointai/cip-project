@@ -136,6 +136,14 @@ export function PartyDetailView({
               <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[var(--color-surface-container)] text-[var(--color-on-surface-variant)] border border-[var(--color-outline-variant)]">
                 {party.category}
               </span>
+              {/* LOCATION PARTY badge (2026-12-16): the books-only identity of a
+                  stockyard location — auto-managed, no manual actions */}
+              {party.isInternal && (
+                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[var(--color-secondary-container)] text-[var(--color-on-secondary-container)] border border-[var(--color-secondary)]/30 flex items-center gap-1">
+                  <MapPin className="w-3 h-3" />
+                  Stock Location
+                </span>
+              )}
             </div>
 
             {party.tradeName && (
@@ -165,7 +173,10 @@ export function PartyDetailView({
             </p>
           </div>
 
-          {canRecordPayments && (
+          {/* A LOCATION party (2026-12-16) takes no manual payments — its
+              ledger books only the automatic transfer vouchers (sale
+              receivable + GRN payable) and stays net-zero by construction */}
+          {canRecordPayments && !party.isInternal && (
             <button
               type="button"
               onClick={() => onRecordPayment(party.id, party.type === 'customer' ? 'payment_in' : 'payment_out')}
@@ -177,7 +188,7 @@ export function PartyDetailView({
             </button>
           )}
 
-          {canManageParties && (
+          {canManageParties && !party.isInternal && (
             <>
               <button
                 type="button"

@@ -9,7 +9,7 @@ import {
   CheckCircle2,
   Boxes,
 } from 'lucide-react';
-import { Party, Item, CompanySettings, SalesStage, BatchMix } from '../../types';
+import { Party, Item, ItemLocation, CompanySettings, SalesStage, BatchMix, isInternalParty } from '../../types';
 import { cloudStore } from '../../services/cloudStore';
 import { SearchableSelect } from './SearchableSelect';
 
@@ -59,6 +59,12 @@ interface BulkDoc {
   partyId: string;
   /** Pasted party text that could not be matched — flagged until fixed */
   partyRaw?: string;
+  /** SALE TO A LOCATION (2026-12-15, internal transfer): the row's recipient
+   *  is a stock location, not a party — the goods transfer FROM the line
+   *  locations TO this location (always on credit; the GRN is auto-issued).
+   *  The picker token `loc:<locationId>` flips the row. */
+  partyKind: 'party' | 'location';
+  locationId: string;
   /** Compulsory fleet vehicle attachment (same rule as the Add Sale form) */
   vehicleId: string;
   /** Outsourced plate — set when vehicleId is the '__out__' marker */
@@ -106,6 +112,14 @@ const PREFIX_BY_STAGE: Record<string, string> = {
 
 const todayStr = () => new Date().toISOString().split('T')[0];
 
+// SALE TO A LOCATION (2026-12-15): locations ride the recipient picker as
+// typed tokens so one selection list serves both parties AND stock locations
+// (a location row is an internal transfer — see partyKind/locationId above)
+const LOCATION_TOKEN_PREFIX = 'loc:';
+const locationToken = (locationId: string) => `${LOCATION_TOKEN_PREFIX}${locationId}`;
+const isLocationToken = (v: string) => v.startsWith(LOCATION_TOKEN_PREFIX);
+const locationFromToken = (v: string) => (isLocationToken(v) ? v.slice(LOCATION_TOKEN_PREFIX.length) : '');
+
 const emptyItemLine = (): BulkItemLine => ({
   id: `bulkline-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
   itemId: '',
@@ -119,6 +133,8 @@ const emptyDoc = (): BulkDoc => ({
   stage: 'sales_order',
   date: todayStr(),
   partyId: '',
+  partyKind: 'party',
+  locationId: '',
   vehicleId: '',
   outsourcedNo: '',
   weight: '',
@@ -140,6 +156,9 @@ interface BulkSalesCreateModalProps {
   onClose: () => void;
   parties: Party[];
   items: Item[];
+  /** Stockyard location masters (§2) — the recipient choices of a LOCATION
+   *  sale (internal transfer): picked in the same selection list as parties. */
+  locations: ItemLocation[];
   settings: CompanySettings;
   /** All document numbers already in use (auto numbering skips them) */
   existingNumbers: string[];
@@ -161,6 +180,7 @@ export function BulkSalesCreateModal({
   onClose,
   parties,
   items,
+  locations,
   settings,
   existingNumbers,
   onAddSale,
@@ -495,6 +515,18 @@ export function BulkSalesCreateModal({
     );
   };
 
+  // LOCATION matching for pasted rows — a pasted stock-location name imports
+  // the row as a sale to a location (internal transfer), not as a bad party
+  const matchLocation = (raw: string): ItemLocation | undefined => {
+    const key = normKey(raw);
+    if (!key || locations.length === 0) return undefined;
+    return (
+      locations.find((l) => normKey(l.name) === key) ||
+      locations.find((l) => normKey(l.code || '') === key) ||
+      locations.find((l) => normKey(l.name).includes(key))
+    );
+  };
+
   const matchItem = (raw: string): Item | undefined => {
     const key = normKey(raw);
     if (!key) return undefined;
@@ -527,14 +559,22 @@ export function BulkSalesCreateModal({
       dataLines.forEach((line) => {
         const cells = line.includes('\t') ? line.split('\t') : line.split(',');
         const get = (i: number) => (cells[i] ?? '').trim();
-        const party = matchParty(get(0));
+        const recipientRaw = get(0);
+        const party = matchParty(recipientRaw);
+        const location = !party ? matchLocation(recipientRaw) : undefined;
         const item = matchItem(get(1));
         const qty = get(2);
         const rate = get(3);
-        const partyKey = party ? party.id : `raw:${normKey(get(0)) || Math.random()}`;
-        if (!party) badParties.add(get(0) || '(empty)');
+        // Recipient key drives the same-party grouping: a party id, a location
+        // token, or a raw bucket for unmatched text
+        const partyKey = party
+          ? party.id
+          : location
+          ? locationToken(location.id)
+          : `raw:${normKey(recipientRaw) || Math.random()}`;
+        if (!party && !location) badParties.add(recipientRaw || '(empty)');
         if (!item) badItems.add(get(1) || '(empty)');
-        if (party && item && Number(qty) > 0) ok++;
+        if ((party || location) && item && Number(qty) > 0) ok++;
 
         const lineDraft: BulkItemLine = {
           ...emptyItemLine(),
@@ -545,9 +585,10 @@ export function BulkSalesCreateModal({
           gstRate: String(item?.taxRateGst ?? 0),
         };
 
-        // Same party as the previous pasted line → another item of THAT doc
+        // Same recipient as the previous pasted line → another item of THAT doc
         const prevDoc = imported[imported.length - 1];
-        if (prevDoc && party && partyKey === lastPartyKey) {
+        const groupingKey = (party || location) ? partyKey : '\u0000-none\u0000';
+        if (prevDoc && (party || location) && partyKey === lastPartyKey) {
           prevDoc.items.push(lineDraft);
         } else {
           imported.push({
@@ -555,10 +596,12 @@ export function BulkSalesCreateModal({
             stage: 'sales_order',
             date: todayStr(),
             partyId: party?.id || '',
-            partyRaw: party ? undefined : get(0),
+            partyKind: location ? 'location' : 'party',
+            locationId: location?.id || '',
+            partyRaw: party || location ? undefined : recipientRaw,
             items: [lineDraft],
           });
-          lastPartyKey = party ? partyKey : '\u0000-none\u0000';
+          lastPartyKey = groupingKey === '\u0000-none\u0000' ? '\u0000-none\u0000' : partyKey;
         }
       });
 
@@ -566,7 +609,11 @@ export function BulkSalesCreateModal({
         // A still-untouched grid (only the untouched default documents) is
         // replaced outright; otherwise the imported documents are appended
         const base = prev.every(
-          (d) => !d.partyId && !d.partyRaw && d.items.every((l) => !l.itemId && !l.itemRaw && !l.quantity && !l.rate)
+          (d) =>
+            (d.partyKind === 'party'
+              ? !d.partyId && !d.partyRaw
+              : !d.locationId) &&
+            d.items.every((l) => !l.itemId && !l.itemRaw && !l.quantity && !l.rate)
         )
           ? []
           : prev;
@@ -575,7 +622,7 @@ export function BulkSalesCreateModal({
       setPasteReport({ ok, badParties: [...badParties], badItems: [...badItems] });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [parties, productItems]
+    [parties, locations, productItems]
   );
 
   // Pasting DIRECTLY anywhere onto the grid (Ctrl+V) fills new rows — the
@@ -618,15 +665,27 @@ export function BulkSalesCreateModal({
     for (let i = 0; i < docs.length; i++) {
       const doc = docs[i];
       const num = finalNumbers[i] || `document ${i + 1}`;
-      // PARTY: either an existing picker selection OR a new party typed
-      // inline (partyRaw is that new legal name; created at save, before
-      // the document). A blank inline input is a validation error.
-      const isNewPartyName = !doc.partyId && doc.partyRaw !== undefined;
-      if (!doc.partyId && !isNewPartyName) {
+      // RECIPIENT: a party (picker selection OR a new party typed inline —
+      // partyRaw is that new legal name, created at save before the document,
+      // a blank inline input is a validation error), OR a stock LOCATION
+      // (SALE TO A LOCATION, internal transfer — 2026-12-15).
+      const isNewPartyName = doc.partyKind === 'party' && !doc.partyId && doc.partyRaw !== undefined;
+      const isLocationSale = doc.partyKind === 'location';
+      if (isLocationSale) {
+        if (!doc.locationId) {
+          setError(`Document ${i + 1} (${num}): Please select the destination location.`);
+          return;
+        }
+        // The transfer records at the money stage ONLY — a quotation to a
+        // location would move nothing (the picker also disables the choice)
+        if (doc.stage === 'quotation') {
+          setError(`Document ${i + 1} (${num}) is a sale to a location — it records at the Sales Order stage only (the GRN is issued on the save).`);
+          return;
+        }
+      } else if (!doc.partyId && !isNewPartyName) {
         setError(`Document ${i + 1} (${num}): Please select a Party.`);
         return;
-      }
-      if (isNewPartyName && !doc.partyRaw.trim()) {
+      } else if (isNewPartyName && !doc.partyRaw.trim()) {
         setError(`Document ${i + 1} (${num}): Type the new party's legal name (or pick one from the list).`);
         return;
       }
@@ -667,6 +726,32 @@ export function BulkSalesCreateModal({
       if (validLines.length === 0) {
         setError(`Document ${i + 1} (${num}): Add at least one valid item with a quantity and rate greater than zero.`);
         return;
+      }
+      // SALE TO A LOCATION — line-level rules of the internal transfer:
+      // produced-on-demand lines and serial-tracked stock are party-sale only,
+      // and every line must leave a bucket different from the destination.
+      if (isLocationSale) {
+        const producedLine = validLines.find((l) => l.produceDirect);
+        if (producedLine) {
+          const nm = items.find((it) => it.id === producedLine.itemId)?.name || 'a produce-direct line';
+          setError(`Document ${i + 1} (${num}): "${nm}" is a produce-and-sell-directly line — record those on a normal party sale (transfers move existing stock only).`);
+          return;
+        }
+        const assetLine = validLines.find((l) => items.find((it) => it.id === l.itemId)?.type === 'asset');
+        if (assetLine) {
+          const nm = items.find((it) => it.id === assetLine.itemId)?.name || 'A serial-tracked item';
+          setError(`Document ${i + 1} (${num}): "${nm}" is serial-tracked — trackable stock cannot be transferred to a location (record it as a normal party sale).`);
+          return;
+        }
+        const targetName = locations.find((l) => l.id === doc.locationId)?.name?.trim().toLowerCase();
+        const sameLocLine = targetName
+          ? validLines.find((l) => (l.locationName || '').trim().toLowerCase() === targetName)
+          : undefined;
+        if (sameLocLine) {
+          const nm = items.find((it) => it.id === sameLocLine.itemId)?.name || 'an item';
+          setError(`Document ${i + 1} (${num}): "${nm}" leaves from the same location it is transferred to — a transfer must move stock BETWEEN two different locations.`);
+          return;
+        }
       }
       // PRODUCE & SELL DIRECTLY: every produce-direct line needs its recipe
       // (the toggle renders disabled without one) and every material
@@ -731,7 +816,9 @@ export function BulkSalesCreateModal({
 
       // PER-DOC PAYMENT (2026-12-02): 'credit' or a live Cash/Bank account —
       // quotations carry no money flow, so an account there is an error.
-      const wantsPayment = doc.paymentValue !== 'credit';
+      // LOCATION rows: always on credit (user rule) — their column renders
+      // disabled and any account pick is ignored at save.
+      const wantsPayment = doc.partyKind !== 'location' && doc.paymentValue !== 'credit';
       if (wantsPayment) {
         if (doc.stage === 'quotation') {
           setError(`Document ${i + 1} (${num}) is a Quotation — quotations carry no money flow. Set its Payment back to Book on Credit.`);
@@ -770,6 +857,8 @@ export function BulkSalesCreateModal({
     }
 
     docs.forEach((doc, i) => {
+      // SALE TO A LOCATION rows book via the soldToLocationId FK only
+      const isLocationSale = doc.partyKind === 'location';
       // Party id: a picker selection, or the id minted for this row's new
       // party a moment ago
       const resolvedPartyId = doc.partyId || createdPartyByDoc.get(doc.id) || '';
@@ -817,7 +906,13 @@ export function BulkSalesCreateModal({
       // Dispatch: own fleet (FK) or OUTSOURCED (typed plate on the master)
       onAddSale({
         saleNumber: finalNumbers[i],
-        partyId: resolvedPartyId,
+        // SALE TO A LOCATION (internal transfer): the destination FK only —
+        // the SERVER resolves the internal location party (and auto-issues the
+        // GRN); the client never picks or mints a hidden party. Normal rows
+        // keep their picked/created party.
+        ...(isLocationSale
+          ? { soldToLocationId: doc.locationId, partyId: undefined }
+          : { partyId: resolvedPartyId }),
         date: doc.date,
         ...(doc.vehicleId === '__out__'
           ? { vehicleNo: doc.outsourcedNo.trim().toUpperCase() }
@@ -850,8 +945,9 @@ export function BulkSalesCreateModal({
       });
       // AUTO PAYMENT-IN: money-stage documents only — one voucher into THIS
       // document's chosen account for its grand total (the credit receivable
-      // is booked by the sale, this books the receipt against it).
-      const docPay = doc.paymentValue !== 'credit' ? activeAccounts.find((a) => a.id === doc.paymentValue) : null;
+      // is booked by the sale, this books the receipt against it). Location
+      // transfers never settle: always on credit (user rule).
+      const docPay = doc.partyKind !== 'location' && doc.paymentValue !== 'credit' ? activeAccounts.find((a) => a.id === doc.paymentValue) : null;
       if (moneyStage && docPay && onAutoPaymentIn) {
         onAutoPaymentIn({
           partyId: resolvedPartyId,
@@ -1005,7 +1101,15 @@ export function BulkSalesCreateModal({
                                   className="w-full px-2 py-1.5 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-lg text-xs font-bold text-[var(--color-on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
                                 >
                                   {STAGE_CHOICES.map((s) => (
-                                    <option key={s.id} value={s.id}>{s.label}</option>
+                                    <option
+                                      key={s.id}
+                                      value={s.id}
+                                      // SALE TO A LOCATION: records at the sales
+                                      // order ONLY (the GRN issues on the save)
+                                      disabled={doc.partyKind === 'location' && s.id === 'quotation'}
+                                    >
+                                      {s.id === 'quotation' && doc.partyKind === 'location' ? `${s.label} — not for location transfers` : s.label}
+                                    </option>
                                   ))}
                                 </select>
                               </td>
@@ -1034,7 +1138,47 @@ export function BulkSalesCreateModal({
                                 />
                               </td>
                               <td rowSpan={docRowSpan} className="py-2 px-3 align-top">
-                                {isNewPartyName ? (
+                                {doc.partyKind === 'location' ? (
+                                  /* SALE TO A LOCATION (2026-12-15): the row's
+                                     recipient is a stock location — the picker
+                                     keeps every choice reachable (switch back
+                                     to a party or the inline create mode). */
+                                  <div>
+                                    <SearchableSelect
+                                      value={locationToken(doc.locationId)}
+                                      onChange={(v) => {
+                                        if (isLocationToken(v)) {
+                                          patchDoc(doc.id, { locationId: locationFromToken(v), partyId: '', partyRaw: undefined });
+                                        } else if (v === '__create_new__') {
+                                          patchDoc(doc.id, { partyKind: 'party', locationId: '', partyId: '', partyRaw: '' });
+                                        } else {
+                                          patchDoc(doc.id, { partyKind: 'party', locationId: '', partyId: v, partyRaw: undefined });
+                                        }
+                                      }}
+                                      placeholder="Type location name..."
+                                      closedDisplay={(() => {
+                                        const loc = locations.find((l) => l.id === doc.locationId);
+                                        return loc ? loc.name : '';
+                                      })()}
+                                      options={[
+                                        ...locations.map((loc) => ({
+                                          value: locationToken(loc.id),
+                                          label: loc.name,
+                                          sub: `${loc.type || 'stock'} · internal transfer destination`,
+                                        })),
+                                        ...parties.map((p) => ({
+                                          value: p.id,
+                                          label: p.name,
+                                          sub: 'Switch to a party sale',
+                                        })),
+                                        ...(onQuickCreateParty ? [{ value: '__create_new__', label: '➕ Create New Party…' }] : []),
+                                      ]}
+                                    />
+                                    <p className="mt-1 text-[9px] font-bold text-[var(--color-primary)] leading-tight">
+                                      Internal transfer — stock moves from each line's location here · booked on credit · GRN auto-issued
+                                    </p>
+                                  </div>
+                                ) : isNewPartyName ? (
                                   /* INLINE NEW PARTY (2026-12-02, replaces the
                                      dialog): typed like the outsourced-vehicle
                                      column — the party is created at SAVE,
@@ -1073,6 +1217,15 @@ export function BulkSalesCreateModal({
                                     <SearchableSelect
                                       value={doc.partyId}
                                       onChange={(v) => {
+                                        // LOCATION SELECTION (2026-12-15): a
+                                        // 'loc:' token flips the row into the
+                                        // internal-transfer mode
+                                        if (isLocationToken(v)) {
+                                          const locId = locationFromToken(v);
+                                          patchDoc(doc.id, { partyKind: 'location', locationId: locId, partyId: '', partyRaw: undefined });
+                                          if (doc.stage === 'quotation') setDocStage(doc, 'sales_order');
+                                          return;
+                                        }
                                         // NEW-PARTY MODE — switch the row to the
                                         // inline legal-name input (raw '' = blank)
                                         if (v === '__create_new__') {
@@ -1094,7 +1247,7 @@ export function BulkSalesCreateModal({
                                           }
                                         }
                                       }}
-                                      placeholder="Type party name..."
+                                      placeholder="Type party or location..."
                                       closedDisplay={(() => {
                                         const p = parties.find((pp) => pp.id === doc.partyId);
                                         return p ? p.name : '';
@@ -1104,6 +1257,13 @@ export function BulkSalesCreateModal({
                                           value: p.id,
                                           label: p.name,
                                           sub: p.tradeName ? `(${p.tradeName})` : undefined,
+                                        })),
+                                        // LOCATIONS IN THE SAME LIST (2026-12-15):
+                                        // a stock location = internal transfer
+                                        ...locations.map((loc) => ({
+                                          value: locationToken(loc.id),
+                                          label: loc.name,
+                                          sub: `${loc.type || 'stock'} · sale to location (transfer)`,
                                         })),
                                         ...(onQuickCreateParty ? [{ value: '__create_new__', label: '➕ Create New Party…' }] : []),
                                       ]}
@@ -1141,7 +1301,10 @@ export function BulkSalesCreateModal({
                               a plain "—" */}
                           <td className="py-1.5 px-1.5 text-center align-center">
                             {(() => {
-                              if (isBulkAssetLine(line.itemId)) {
+                              // SALE TO A LOCATION: transfers move existing
+                              // stock only — produced-on-demand lines are
+                              // party-sale exclusive (the save refuses too)
+                              if (doc.partyKind === 'location' || isBulkAssetLine(line.itemId)) {
                                 return <span className="text-[11px] font-semibold text-[var(--color-on-surface-variant)]">—</span>;
                               }
                               const lineMix = activeMixByItem.get(line.itemId);
@@ -1475,22 +1638,35 @@ export function BulkSalesCreateModal({
                                   the credit flow and adds one payment-in voucher
                                   for this doc's grand total into it at save. */}
                               <td rowSpan={docRowSpan} className="py-2 px-3 align-top">
-                                <SearchableSelect
-                                  value={doc.paymentValue}
-                                  onChange={(v) => patchDoc(doc.id, { paymentValue: v || 'credit' })}
-                                  closedDisplay={doc.paymentValue === 'credit'
-                                    ? 'Book on Credit'
-                                    : (activeAccounts.find((a) => a.id === doc.paymentValue)?.name || '')}
-                                  placeholder="Book on Credit…"
-                                  options={[
-                                    { value: 'credit', label: 'Book on Credit' },
-                                    ...activeAccounts.map((a) => ({
-                                      value: a.id,
-                                      label: a.name,
-                                      sub: a.type === 'bank' ? 'Bank account' : 'Cash account',
-                                    })),
-                                  ]}
-                                />
+                                {doc.partyKind === 'location' ? (
+                                  /* ALWAYS ON CREDIT (user rule): a transfer to
+                                     a location carries no Cash/Bank settlement */
+                                  <div>
+                                    <span className="block px-2 py-1.5 bg-[var(--color-surface-container)] text-[10px] font-bold text-[var(--color-on-surface-variant)] cursor-not-allowed select-none">
+                                      Book on Credit
+                                    </span>
+                                    <p className="mt-1 text-[9px] font-semibold text-[var(--color-on-surface-variant)] leading-tight">
+                                      Internal — credit only
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <SearchableSelect
+                                    value={doc.paymentValue}
+                                    onChange={(v) => patchDoc(doc.id, { paymentValue: v || 'credit' })}
+                                    closedDisplay={doc.paymentValue === 'credit'
+                                      ? 'Book on Credit'
+                                      : (activeAccounts.find((a) => a.id === doc.paymentValue)?.name || '')}
+                                    placeholder="Book on Credit…"
+                                    options={[
+                                      { value: 'credit', label: 'Book on Credit' },
+                                      ...activeAccounts.map((a) => ({
+                                        value: a.id,
+                                        label: a.name,
+                                        sub: a.type === 'bank' ? 'Bank account' : 'Cash account',
+                                      })),
+                                    ]}
+                                  />
+                                )}
                               </td>
                             </>
                           )}

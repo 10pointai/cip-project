@@ -6,6 +6,8 @@ import {
   ItemCategory,
   ItemUnit,
   ItemLocation,
+  ItemSubLocation,
+  ItemIssue,
   BatchMix,
   InventoryUnit,
   InventoryUnitEvent,
@@ -41,7 +43,7 @@ import { api } from './api';
 /** The 25 store collections, as addressable fetch targets. */
 export type CollectionName =
   | 'parties' | 'transactions' | 'settings' | 'items' | 'categories' | 'units'
-  | 'locations' | 'productionBatches' | 'batchMixes' | 'inventoryUnits' | 'orders' | 'sales' | 'saleInvoices' | 'purchases'
+  | 'locations' | 'subLocations' | 'issues' | 'productionBatches' | 'batchMixes' | 'inventoryUnits' | 'orders' | 'sales' | 'saleInvoices' | 'purchases'
   | 'vehicles' | 'drivers' | 'tripSlips' | 'employees' | 'attendance'
   | 'leaves' | 'employeePayments' | 'employeeLedgerTransactions' | 'accounts'
   | 'transfers' | 'adjustments'
@@ -92,7 +94,8 @@ const FEATURE_COLLECTIONS: Record<string, CollectionName[]> = {
   // rows only appeared after visiting the Employees feature (its loadFeature
   // was the sole fetcher of the collection).
   'cash-bank': ['accounts', 'transfers', 'adjustments', 'transactions', 'parties', 'employeePayments', 'employeeLedgerTransactions'],
-  items: ['items', 'categories', 'units', 'locations', 'stockAdjustments', 'inventoryUnits'],
+  // subLocations: read ONLY by Manage Locations (never by sales/purchases)
+  items: ['items', 'categories', 'units', 'locations', 'subLocations', 'stockAdjustments', 'inventoryUnits'],
   // 'batchMixes' + 'productionBatches' ride with sales: the produce-direct
   // run toggle in the sale form resolves each line's recipe from this
   // snapshot — fetching them only on the Production tab left the sale order
@@ -117,6 +120,8 @@ const FEATURE_COLLECTIONS: Record<string, CollectionName[]> = {
   // and accounts ride along — recording a bank-linked payout needs them.
   employees: ['employees', 'leaves', 'employeePayments', 'employeeLedgerTransactions', 'accounts'],
   evidence: ['evidenceFolders', 'evidenceFiles', 'parties'],
+  // ISSUE tab (2026-12-16): the register + what the New Issue rows pick from
+  issue: ['issues', 'items', 'locations', 'subLocations'],
 };
 
 // Collection → REST fetch. Both evidence members of one GET /documents/evidence
@@ -128,6 +133,8 @@ const COLLECTION_FETCHERS: Partial<Record<CollectionName, () => Promise<{ succes
   categories: () => api.getCategories(),
   units: () => api.getUnits(),
   locations: () => api.getLocations(),
+  subLocations: () => api.getSubLocations(),
+  issues: () => api.getIssues(),
   productionBatches: () => api.getBatches(),
   batchMixes: () => api.getBatchMixes(),
   inventoryUnits: () => api.getInventoryUnits(),
@@ -201,6 +208,8 @@ class CloudStore {
   private categories: ItemCategory[] = [];
   private units: ItemUnit[] = [];
   private locations: ItemLocation[] = [];
+  private subLocations: ItemSubLocation[] = [];
+  private issues: ItemIssue[] = [];
   private productionBatches: ProductionBatchRun[] = [];
   private batchMixes: BatchMix[] = [];
   private inventoryUnits: InventoryUnit[] = [];
@@ -398,6 +407,8 @@ class CloudStore {
       if (loaded.categories) this.categories = loaded.categories as ItemCategory[];
       if (loaded.units) this.units = loaded.units as ItemUnit[];
       if (loaded.locations) this.locations = loaded.locations as ItemLocation[];
+      if (loaded.subLocations) this.subLocations = loaded.subLocations as ItemSubLocation[];
+      if (loaded.issues) this.issues = loaded.issues as ItemIssue[];
       if (loaded.productionBatches) this.productionBatches = loaded.productionBatches as ProductionBatchRun[];
       if (loaded.batchMixes) this.batchMixes = loaded.batchMixes as BatchMix[];
       if (loaded.inventoryUnits) this.inventoryUnits = loaded.inventoryUnits as InventoryUnit[];
@@ -523,6 +534,8 @@ class CloudStore {
   public getCategories(): ItemCategory[] { return [...this.categories]; }
   public getUnits(): ItemUnit[] { return [...this.units]; }
   public getLocations(): ItemLocation[] { return [...this.locations]; }
+  public getSubLocations(): ItemSubLocation[] { return [...this.subLocations]; }
+  public getIssues(): ItemIssue[] { return [...this.issues]; }
   public getProductionBatches(): ProductionBatchRun[] { return [...this.productionBatches]; }
   public getBatchMixes(): BatchMix[] { return [...this.batchMixes]; }
   /** @deprecated legacy `orders` rows (retired table) — read-only */
@@ -1026,6 +1039,72 @@ class CloudStore {
     return false;
   }
 
+  // Issues (2026-12-16) — AWAIT the server (its stock checks must reach the
+  // modal as errors), then refresh the register + items (stock moved).
+  public async createIssues(rows: Array<{ itemId: string; locationId: string; subLocationId: string; quantity: number; date: string; notes?: string }>): Promise<ItemIssue[]> {
+    const res = await api.createIssues(rows);
+    const created = res?.data || [];
+    this.issues = [...created, ...this.issues];
+    this.notify();
+    this.loadCollections(['issues', 'items']);
+    return created;
+  }
+
+  public async updateIssue(id: string, updates: { subLocationId?: string; date?: string; notes?: string }): Promise<ItemIssue> {
+    const res = await api.updateIssue(id, updates);
+    const saved = res?.data;
+    if (!saved?.id) throw new Error('Issue could not be saved.');
+    this.issues = this.issues.map((i) => (i.id === id ? { ...i, ...saved } : i));
+    this.notify();
+    this.loadCollections(['issues', 'items']);
+    return saved;
+  }
+
+  /** Bring issued stock back into the issue's location (partial allowed). */
+  public async returnIssue(id: string, data: { quantity: number; date: string; notes?: string }): Promise<ItemIssue> {
+    const res = await api.returnIssue(id, data);
+    const saved = res?.data;
+    if (!saved?.id) throw new Error('Return could not be saved.');
+    this.issues = this.issues.map((i) => (i.id === id ? { ...i, ...saved } : i));
+    this.notify();
+    this.loadCollections(['issues', 'items']);
+    return saved;
+  }
+
+  /** MARK CONSUMED (2026-12-17): issued stock that was USED UP — deducted
+   *  from the outstanding balance forever, never returned. Books-only (no
+   *  stock change), so only the issues register refreshes. */
+  public async consumeIssue(id: string, data: { quantity: number; date: string; notes?: string }): Promise<ItemIssue> {
+    const res = await api.consumeIssue(id, data);
+    const saved = res?.data;
+    if (!saved?.id) throw new Error('Consumption could not be saved.');
+    this.issues = this.issues.map((i) => (i.id === id ? { ...i, ...saved } : i));
+    this.notify();
+    this.loadCollections(['issues']);
+    return saved;
+  }
+
+  // Sub-locations (2026-12-16) — add/edit only. Unlike most writes these
+  // AWAIT the server: its validation (duplicate name/code under the parent)
+  // must reach the form as an error instead of leaving a phantom row.
+  public async addSubLocation(sub: { locationId: string; name: string; code?: string }): Promise<ItemSubLocation> {
+    const res = await api.createSubLocation(sub);
+    const created = res?.data;
+    if (!created?.id) throw new Error('Sub-location could not be saved.');
+    this.subLocations = [...this.subLocations, created];
+    this.notify();
+    return created;
+  }
+
+  public async updateSubLocation(id: string, updates: { name?: string; code?: string }): Promise<ItemSubLocation> {
+    const res = await api.updateSubLocation(id, updates);
+    const saved = res?.data;
+    if (!saved?.id) throw new Error('Sub-location could not be saved.');
+    this.subLocations = this.subLocations.map((s) => (s.id === id ? saved : s));
+    this.notify();
+    return saved;
+  }
+
   // Stock Adjustments
   public addStockAdjustment(adj: Partial<ItemStockAdjustment>): ItemStockAdjustment {
     return this.createStockAdjustment(adj);
@@ -1231,6 +1310,10 @@ class CloudStore {
       id: payload.id || `sale-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
       saleNumber: payload.saleNumber || stage?.stageNumber || `SALE-${Date.now().toString().substr(-6)}`,
       partyId: payload.partyId || '',
+      // SALE TO A LOCATION (internal transfer): the optimistic row carries the
+      // transfer FK so the badge shows instantly; the server response replaces
+      // the row with the authoritative state (internal party + GRN id) anyway
+      soldToLocationId: payload.soldToLocationId || undefined,
       date: payload.date || now.split('T')[0],
       status: 'pending',
       notes: payload.notes,
@@ -1278,7 +1361,13 @@ class CloudStore {
           this.sales = this.sales.map((s) => (s.id === optimistic.id ? { ...created } : s));
           this.notify();
         }
-        await this.loadCollections(SALE_TOUCH);
+        // SALE TO A LOCATION: the server auto-mints the destination's GRN
+        // purchase — its collection joins the touch set only for transfers
+        await this.loadCollections(
+          payload.soldToLocationId
+            ? ([...SALE_TOUCH, 'purchases'] as CollectionName[])
+            : SALE_TOUCH
+        );
         this.refreshCounts();
       })
       .catch((err) => console.error('[CloudStore] addSale cloud error:', err));

@@ -66,8 +66,15 @@ salesRouter.get('/:id', async (req: Request, res: Response) => {
 salesRouter.post('/', requirePermission('manage_sales'), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const data = req.body;
-    if (!data.partyId || !Array.isArray(data.items) || data.items.length === 0) {
-      return res.status(400).json({ success: false, error: 'partyId and items are required' });
+    // A SALE TO A LOCATION (2026-12-15, internal transfer) carries NO partyId —
+    // the server resolves the destination's internal location party itself from
+    // the soldToLocationId FK (the client never picks the hidden party).
+    const isLocationTransfer = Boolean(data.soldToLocationId);
+    if (!Array.isArray(data.items) || data.items.length === 0) {
+      return res.status(400).json({ success: false, error: 'items are required' });
+    }
+    if (!isLocationTransfer && !data.partyId) {
+      return res.status(400).json({ success: false, error: 'partyId is required' });
     }
     // A DIRECT invoice (2026-10-28, client wish) is allowed: a sale created
     // straight at the sales_invoice stage — no sales order behind it. What

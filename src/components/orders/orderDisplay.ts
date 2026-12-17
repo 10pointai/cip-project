@@ -64,6 +64,14 @@ export interface StageDocDisplay {
 export interface OrderDisplay extends Order {
   inventoryApplied: boolean;
   cashApplied: boolean;
+  /** SALE TO A LOCATION (2026-12-15): internal transfer destination FK + live view */
+  soldToLocationId?: string;
+  soldToLocationName?: string;
+  /** INTERNAL TRANSFER GRN (2026-12-15): the system purchase auto-issued by a
+   *  location sale — never editable/deletable from the Purchases module */
+  isInternal?: boolean;
+  sourceSaleId?: string;
+  sourceSaleNumber?: string;
   /** Member of a consolidated sales invoice (locked + completed) */
   isInvoiced?: boolean;
   /** Total line weight in tonnes (sales dispatch planning — hydrated sum) */
@@ -143,6 +151,8 @@ export function saleToDisplay(s: Sale): OrderDisplay {
     type: 'sales',
     partyId: s.partyId,
     partyName: s.partyName,
+    soldToLocationId: (s as any).soldToLocationId,
+    soldToLocationName: (s as any).soldToLocationName,
     date: s.date,
     status: s.status,
     stage: latestStage?.stageType || 'sales_order',
@@ -212,6 +222,9 @@ export function purchaseToDisplay(p: Purchase): OrderDisplay {
     type: 'purchase',
     partyId: p.partyId || 'unassigned',
     partyName: p.partyName || (p.partyId ? undefined : 'Unassigned (RFQ Ingestion)'),
+    isInternal: Boolean((p as any).isInternal),
+    sourceSaleId: (p as any).sourceSaleId,
+    sourceSaleNumber: (p as any).sourceSaleNumber,
     date: p.date,
     status: p.status,
     purchaseStage: latestStage?.stageType,
@@ -295,7 +308,10 @@ export const purchaseStageActionMenu = (order: OrderDisplay): Array<{ stageType:
 };
 
 export const isPurchaseLocked = (order: OrderDisplay) =>
-  (order.purchaseStage || 'purchase_order') === 'goods_receipt' || order.status === 'cancelled';
+  (order.purchaseStage || 'purchase_order') === 'goods_receipt' ||
+  order.status === 'cancelled' ||
+  // INTERNAL TRANSFER GRN (2026-12-15): follows its sale — no manual edits
+  Boolean(order.isInternal);
 export const purchaseEditLabelFor = (order: OrderDisplay) =>
   (order.purchaseStage || 'purchase_order') === 'rfq' ? 'Edit Request Quotation' : 'Edit Purchase Order';
 export const canViewProforma = (order: OrderDisplay) => {

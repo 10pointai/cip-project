@@ -20,6 +20,7 @@ import {
   fetchCategoriesDirect,
   fetchUnitsDirect,
   fetchLocationsDirect,
+  fetchSubLocationsDirect,
   fetchStockAdjustmentsDirect,
 } from '../mysql/operationsService';
 
@@ -297,6 +298,58 @@ locationsRouter.delete('/:id', requirePermission('manage_inventory'), async (req
     res.json({ success: serverDb.deleteLocation(req.params.id) });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ============================================================================
+// SUB-LOCATIONS (2026-12-16) — mounted at /api/sub-locations
+// One-level subdivisions of a stock location. Master data only (no stock,
+// sale or purchase reads them). Add/edit only — no DELETE route (user
+// decision). Restricted users see/manage only the sub-locations of their
+// assigned parent locations, mirroring the location master scope.
+// ============================================================================
+export const subLocationsRouter = Router();
+subLocationsRouter.use(authenticateToken);
+
+const subLocationBizStatus = (msg: string) =>
+  /required|not found|already|cannot/i.test(msg || '') ? 400 : 500;
+
+subLocationsRouter.get('/', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const scope = resolveInventoryScope(req.user);
+    const all = await fetchSubLocationsDirect();
+    const data = scope.restricted ? all.filter((s) => scope.allowed.has(s.locationId)) : all;
+    res.json({ success: true, data });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+subLocationsRouter.post('/', requirePermission('manage_inventory'), (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const scope = resolveInventoryScope(req.user);
+    if (scope.restricted && !scope.allowed.has(String(req.body?.locationId || ''))) {
+      return res.status(403).json({ success: false, error: 'Cannot add a sub-location to a location outside your assigned inventory locations.' });
+    }
+    const created = serverDb.createSubLocation(req.body || {}, actingUserId(req));
+    res.status(201).json({ success: true, data: created });
+  } catch (err: any) {
+    res.status(subLocationBizStatus(err.message)).json({ success: false, error: err.message });
+  }
+});
+subLocationsRouter.put('/:id', requirePermission('manage_inventory'), (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const existing = serverDb.getSubLocations().find((s) => s.id === req.params.id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Sub-location not found' });
+    }
+    const scope = resolveInventoryScope(req.user);
+    if (scope.restricted && !scope.allowed.has(existing.locationId)) {
+      return res.status(403).json({ success: false, error: 'Cannot modify a sub-location outside your assigned inventory locations.' });
+    }
+    const updated = serverDb.updateSubLocation(req.params.id, req.body || {}, actingUserId(req));
+    res.json({ success: true, data: updated });
+  } catch (err: any) {
+    res.status(subLocationBizStatus(err.message)).json({ success: false, error: err.message });
   }
 });
 
