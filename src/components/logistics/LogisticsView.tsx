@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { Vehicle, Employee, TripSlip, Order, CompanySettings, VehicleEmiDetails, VehicleEmiEntry, VehicleExpenseEntry, CashBankAccount, Sale, Item, Party, isDieselItemName } from '../../types';
 import { EntityDocumentsSection, StagedDocument } from '../common/EntityDocumentsSection';
+import { NonPartyBadge } from '../common/NonPartyBadge';
 import { cloudStore as localDb } from '../../services/cloudStore';
 import { SearchableSelect } from '../orders/SearchableSelect';
 import { OrderDetailModal } from '../orders/OrderDetailModal';
@@ -1136,8 +1137,12 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({ onOpenDriverProfil
                               : (linkedSale?.partyName || slip.partyName || '—');
                             return (
                               <>
-                                <div className="font-bold text-[var(--color-on-surface)] max-w-[180px] truncate" title={partyLabel}>
-                                  {partyLabel}
+                                <div className="flex items-center gap-1.5 max-w-[220px]">
+                                  {/* NON-PARTY (2026-12-18): badge before a non-party sale's name */}
+                                  {(linkedSale as any)?.nonPartyName && <NonPartyBadge />}
+                                  <div className="font-bold text-[var(--color-on-surface)] truncate" title={partyLabel}>
+                                    {partyLabel}
+                                  </div>
                                 </div>
                                 {party?.tradeName ? (
                                   <div className="text-[10px] text-[var(--color-on-surface-variant)] font-medium mt-0.5 max-w-[180px] truncate">

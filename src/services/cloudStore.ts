@@ -94,7 +94,9 @@ const FEATURE_COLLECTIONS: Record<string, CollectionName[]> = {
   // direct transactions render in the account ledger — without this entry the
   // rows only appeared after visiting the Employees feature (its loadFeature
   // was the sole fetcher of the collection).
-  'cash-bank': ['accounts', 'transfers', 'adjustments', 'transactions', 'parties', 'employeePayments', 'employeeLedgerTransactions'],
+  // 'sales' (2026-12-18): a non-party receipt resolves its typed bill-to name
+  // from its sale when the voucher carries no name snapshot.
+  'cash-bank': ['accounts', 'transfers', 'adjustments', 'transactions', 'parties', 'sales', 'employeePayments', 'employeeLedgerTransactions'],
   // subLocations: read ONLY by Manage Locations (never by sales/purchases)
   items: ['items', 'categories', 'units', 'locations', 'subLocations', 'stockAdjustments', 'inventoryUnits'],
   // 'batchMixes' + 'productionBatches' ride with sales: the produce-direct
@@ -286,8 +288,11 @@ class CloudStore {
         const d = res.data;
         if (d.parties) this.parties = d.parties;
         if (d.transactions) {
+          // NON-PARTY receipts (2026-12-18) carry partyId NULL by design (the
+          // money settled straight into the account) — they stay visible; only
+          // an unknown NON-NULL party id filters out.
           const validPartyIds = new Set((this.parties || []).map((p) => p.id));
-          this.transactions = d.transactions.filter((t) => validPartyIds.has(t.partyId));
+          this.transactions = d.transactions.filter((t) => !t.partyId || validPartyIds.has(t.partyId));
         }
         if (d.settings) this.settings = d.settings;
         if (d.items) this.items = d.items;
@@ -399,10 +404,12 @@ class CloudStore {
         // (fresh in this load, or previously loaded). Until then keep every
         // row — the server JOINs party names itself, so worst case the filter
         // is a client-side refinement, never a correctness requirement.
+        // NON-PARTY receipts (2026-12-18) carry partyId NULL by design (the
+        // money settled straight into the account) — they stay visible.
         const guardTransactions = Boolean(loaded.parties) || this.parties.length > 0;
         if (guardTransactions) {
           const validPartyIds = new Set(this.parties.map((p) => p.id));
-          this.transactions = (loaded.transactions as Transaction[]).filter((t) => validPartyIds.has(t.partyId));
+          this.transactions = (loaded.transactions as Transaction[]).filter((t) => !t.partyId || validPartyIds.has(t.partyId));
         } else {
           this.transactions = loaded.transactions as Transaction[];
         }
@@ -531,8 +538,11 @@ class CloudStore {
   public getParties(): Party[] { return [...this.parties]; }
   public getPartyById(id: string): Party | undefined { return this.parties.find((p) => p.id === id); }
   public getTransactions(): Transaction[] {
+    // NON-PARTY vouchers (2026-12-18): a non-party sale's receipt carries NO
+    // party (the money settles straight into its bank account) — it must stay
+    // visible to Cash & Bank; only a real, unknown party id filters out.
     const validPartyIds = new Set(this.parties.map((p) => p.id));
-    return this.transactions.filter((t) => validPartyIds.has(t.partyId));
+    return this.transactions.filter((t) => !t.partyId || validPartyIds.has(t.partyId));
   }
   public getSettings(): CompanySettings { return { ...this.settings }; }
   public getItems(): Item[] { return [...this.items]; }
@@ -864,6 +874,43 @@ class CloudStore {
       api.updateItem(id, this.sanitizeForApi(updates, 'updateItem')).then(() => this.refreshAfter(['items'], false)).catch((err) => console.error('[CloudStore] updateItem cloud error:', err));
     }
     return updated;
+  }
+
+  // PURCHASE ON SALE (2026-12-18): the item-profile toggle + its vendor config
+  // write AWAIT the server so the form surfaces the validation refusals
+  // (products only; the vendor + price config is complete before it enables)
+  // — fire-and-forget updateItem would swallow them into the console.
+  // The PUT response is the STORED row WITHOUT its read-time view fields (the
+  // FIFO movements ledger + stock valuation hydrate at read time, and
+  // serverDb.updateItem never persists them on the row) — swapping the item
+  // with it blanked the profile's Movements ledger until the next manual
+  // sync. Overlay the saved config fields ON the live hydrated row instead,
+  // then re-read the item collection exactly like every other edit.
+  public async saveItemPurchaseOnSale(id: string, updates: Partial<Item>): Promise<Item> {
+    const res = await api.updateItem(id, this.sanitizeForApi(updates, 'updateItem'));
+    const saved = res?.data;
+    if (!saved?.id) throw new Error('The purchase-on-sale setting could not be saved.');
+    this.items = this.items.map((it) => {
+      if (it.id !== id) return it;
+      return {
+        ...saved,
+        // Hydrated/derived view fields the stored row never carries — keep the
+        // live row's ledger + location buckets + valuation until the re-read
+        // below lands with the authoritative hydrated snapshot.
+        movements: it.movements,
+        locations: it.locations,
+        stockLocation: it.stockLocation,
+        stockLocations: it.stockLocations,
+        stockValue: it.stockValue,
+        valuationRate: it.valuationRate,
+        lastStockUpdate: it.lastStockUpdate,
+        unit: it.unit ?? saved.unit,
+      };
+    });
+    this.notify();
+    // Authoritative re-read: the GET response hydrates movements + valuation.
+    this.refreshAfter(['items'], false);
+    return saved;
   }
 
   public deleteItem(id: string): boolean {

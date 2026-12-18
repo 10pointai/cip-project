@@ -286,6 +286,33 @@ export function PurchaseStageDocCard({ doc, order, currencyCode, onOpenDocument 
                 )}
               </tr>
             ))}
+            {/* Transport / Fleet cost row — INTERNAL TRANSFER GRN mirror
+                (2026-12-18, user decision): the sale that issued this GRN
+                carries the same transport row verbatim (same amount, same GST
+                slab) — the GRN document mirrors the sale document exactly.
+                The books follow: the payable voucher includes the row. */}
+            {order && doc.stageType === 'goods_receipt' && Number(order.transportCharges) > 0 && (
+              <tr>
+                <td className="py-1.5 px-2 font-semibold text-[var(--color-on-surface)]">
+                  Transport / Fleet Charges
+                  <span className="block text-[9px] text-[var(--color-on-surface-variant)] font-medium">
+                    {(Number(order.weightTonnes) || 0).toLocaleString('en-IN')} MT × {(Number(order.distanceKm) || 0).toLocaleString('en-IN')} km
+                    {Number(order.freightRatePerTonne) > 0 ? ` @ ₹${Number(order.freightRatePerTonne)}/T-km` : ''}
+                  </span>
+                </td>
+                <td className="py-1.5 px-2 text-[var(--color-on-surface-variant)] font-medium">—</td>
+                <td className="py-1.5 px-2 text-right font-bold text-[var(--color-on-surface)]">
+                  {(Number(order.weightTonnes) || 0).toLocaleString('en-IN')} MT
+                </td>
+                <td className="py-1.5 px-2 text-right text-[var(--color-on-surface-variant)]">
+                  {Number(order.freightRatePerTonne) > 0 ? formatCurrency2(Number(order.freightRatePerTonne)) : '—'}
+                </td>
+                <td className="py-1.5 px-2 text-right text-[var(--color-on-surface-variant)]">{Number((order as any).freightGstRate) || 0}%</td>
+                <td className="py-1.5 px-2 text-right font-bold text-[var(--color-on-surface)]">
+                  {formatCurrency2(Number(order.transportCharges) + Math.round(((Number(order.transportCharges) || 0) * (Number((order as any).freightGstRate) || 0) / 100) * 100) / 100)}
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>

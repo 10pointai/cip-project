@@ -9,6 +9,7 @@ import {
 } from '../../types';
 import { cloudStore as localDb } from '../../services/cloudStore';
 import { EntityDocumentsSection } from '../common/EntityDocumentsSection';
+import { NonPartyBadge } from '../common/NonPartyBadge';
 
 interface VehicleDetailPageProps {
   vehicle: Vehicle;
@@ -719,8 +720,12 @@ export function VehicleDetailPage({ vehicle, sales, onBack, onEdit, onOpenRst }:
                       </td>
                       <td className="py-2.5 px-3">
                         {/* Party NAME (never tradeName) — same as the trips tab */}
-                        <span className="font-semibold text-[var(--color-on-surface)] truncate block max-w-[180px]">
-                          {partyOfSlip(s, linked)}
+                        <span className="flex items-center gap-1.5 max-w-[220px]">
+                          {/* NON-PARTY (2026-12-18): badge before a non-party sale's name */}
+                          {(linked as any)?.nonPartyName && <NonPartyBadge />}
+                          <span className="font-semibold text-[var(--color-on-surface)] truncate block">
+                            {partyOfSlip(s, linked)}
+                          </span>
                         </span>
                       </td>
                       <td className="py-2.5 px-3 text-right font-bold">

@@ -180,6 +180,8 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         isActive: Boolean(p.is_active),
         // INTERNAL LOCATION PARTY (2026-12-15): the flag + its location FK
         isInternal: Boolean(p.is_internal),
+        // NON-PARTY HOLDER (2026-12-18): hidden one-per-sale name holder
+        isNonParty: Boolean(p.is_non_party),
         internalLocationId: p.internal_location_id || undefined,
         createdAt: p.created_at,
         updatedAt: p.updated_at,
@@ -212,6 +214,12 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         taxRateGst: parseNum(it.tax_rate_gst, 18),
         salePrice: parseNum(it.sale_price),
         purchasePrice: parseNum(it.purchase_price),
+        // PURCHASE ON SALE (2026-12-18): the product's fixed vendor setup —
+        // party is a FK, the display resolves from the parties master (§2)
+        purchaseOnSaleEnabled: Boolean(it.purchase_on_sale_enabled),
+        purchaseOnSalePartyId: it.purchase_on_sale_party_id || undefined,
+        purchaseOnSaleRate: it.purchase_on_sale_rate !== null && it.purchase_on_sale_rate !== undefined ? parseNum(it.purchase_on_sale_rate) : undefined,
+        purchaseOnSaleGstRate: it.purchase_on_sale_gst_rate !== null && it.purchase_on_sale_gst_rate !== undefined ? parseNum(it.purchase_on_sale_gst_rate) : undefined,
         openingStock: it.opening_stock !== null && it.opening_stock !== undefined ? parseNum(it.opening_stock) : undefined,
         openingStockPrice: it.opening_stock_price !== null && it.opening_stock_price !== undefined ? parseNum(it.opening_stock_price) : undefined,
         openingStockDate: it.opening_stock_date || undefined,
@@ -294,7 +302,7 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
       const stockMovements: StockMovementRecord[] = [];
       try {
         const [smRows]: [any[], any] = await conn.query(`
-          SELECT sm.*, p.name AS party_display,
+          SELECT sm.*, p.name AS party_display, p.is_non_party AS party_is_non_party,
                  loc.name AS location_display,
                  veh.registration_number AS vehicle_display,
                  u.full_name AS created_by_name,
@@ -337,6 +345,7 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             referenceNumber: m.reference_number || undefined,
             referenceId: m.reference_id || undefined,
             sourcePartyOrBatch: m.party_display || m.vehicle_display || m.subloc_display || undefined,
+            sourceIsNonParty: Boolean(m.party_display && Number(m.party_is_non_party) === 1) || undefined,
             notes: m.notes || undefined,
             referenceType: m.reference_type || undefined,
             // DONE-BY AUDIT (2026-11-27): FK only — the sandbox hydrator
@@ -357,6 +366,7 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             balanceAfter: m.balance_after !== null && m.balance_after !== undefined ? parseNum(m.balance_after) : 0,
             referenceNumber: m.reference_number || undefined,
             sourcePartyOrBatch: m.party_display || m.vehicle_display || m.subloc_display || undefined,
+            sourceIsNonParty: Boolean(m.party_display && Number(m.party_is_non_party) === 1) || undefined,
             notes: m.notes || undefined,
             createdById: m.created_by_id || undefined,
             createdByName: m.created_by_name || m.created_by_username || undefined,
@@ -383,14 +393,19 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
       // against the parties / cash_bank_accounts masters at read time, so renames
       // update every voucher display. No name copies are stored on the row.
       const [txRows]: [any[], any] = await conn.query(
-        `SELECT t.*, p.id AS party_exists, p.name AS party_display, acc.name AS account_display
+        `SELECT t.*, p.id AS party_exists, p.name AS party_display, acc.name AS account_display,
+                COALESCE(t.non_party_name, nps.non_party_name) AS non_party_name
          FROM transactions t
          LEFT JOIN parties p ON p.id = t.party_id
          LEFT JOIN cash_bank_accounts acc ON acc.id = t.account_id
+         LEFT JOIN sales_orders nps ON nps.settlement_voucher_id = t.id AND t.party_id IS NULL
          ORDER BY t.date DESC, t.created_at DESC`
       );
+      // NON-PARTY vouchers (2026-12-18): a non-party sale's receipt carries
+      // party_id NULL (money books straight into its Cash/Bank account) — it
+      // must ride the snapshot; only an UNKNOWN non-null party filters out.
       const transactions: Transaction[] = txRows
-        .filter((t) => t.party_exists !== null && t.party_exists !== undefined)
+        .filter((t) => t.party_exists !== null && t.party_exists !== undefined || (t.party_id === null || t.party_id === undefined))
         .map((t) => ({
         id: t.id,
         voucherNumber: t.voucher_number,
@@ -400,6 +415,8 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
         type: t.type,
         partyId: t.party_id,
         partyName: t.party_display || undefined,
+        // NON-PARTY receipt (2026-12-18): the typed bill-to snapshot
+        nonPartyName: t.non_party_name || undefined,
         partyType: (t.party_type as any) || 'customer',
         amount: parseNum(t.amount),
         paymentMode: t.payment_mode || undefined,
@@ -785,10 +802,12 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             saleId: li.sale_id,
             stageId: li.sales_order_stage_id || undefined,
             itemId: li.item_id,
-            unitId: li.unit_id || undefined,
-            itemName: li.item_name || undefined,
+            // NON-INVENTORY LINE (2026-12-18): the typed name IS the line's
+            // item name (no catalog row to join — name_display is JOIN-null)
+            itemName: li.item_name || li.non_inventory_name || undefined,
+            nonInventoryName: li.non_inventory_name || undefined,
             itemCode: li.item_code || undefined,
-            unit: li.unit_display || undefined,
+            unit: li.item_id ? (li.unit_display || undefined) : undefined,
             location: li.location_display || undefined,
             quantity: numOr(li.quantity),
             rate: numOr(li.rate),
@@ -804,6 +823,10 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             // Produce-&-sell-directly flag (dispatch posts no outward; the run
             // carrying sale_id + sale_item_id is the linked production record)
             produceDirect: Boolean(li.produce_direct),
+            // PURCHASE ON SALE line toggle (2026-12-18): TRI-STATE — 1 = the
+            // line mints its item-GRN with the sale, 0 = the line opted out,
+            // NULL = legacy/undefined (the item master's setup then decides)
+            purchaseOnSale: li.purchase_on_sale === 1 ? true : (li.purchase_on_sale === 0 ? false : undefined),
           });
           saleItemsByBucket.set(key, list);
         }
@@ -843,6 +866,9 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             saleNumber: so.sale_number,
             partyId: so.party_id,
             partyName: so.party_display || undefined, // live view (§2)
+            // NON-PARTY SALE (2026-12-18): the typed bill-to name (party_id
+            // is NULL — the money settled straight into a Cash/Bank account)
+            nonPartyName: so.non_party_name || undefined,
             // SALE TO A LOCATION (2026-12-15): transfer FKs + live location name
             soldToLocationId: so.sold_to_location_id || undefined,
             soldToLocationName: so.sold_location_display || undefined, // live view (§2)
@@ -872,6 +898,8 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
             isInvoiced: Boolean(so.is_invoiced),
             // CREATE CANCELLED RST (2026-12-17): the frozen plain-registration flag
             isCancelledRst: Boolean(so.is_cancelled_rst),
+            // NON-RST SALE (2026-12-18): SO-numbered, no dispatch trip
+            isNonRst: Boolean(so.is_non_rst),
             settlementType: so.settlement_type || (so.settlement_voucher_id ? 'account' : undefined),
             settlementAccountId: so.settlement_account_id || undefined,
             settlementAccountName: so.settlement_account_display || undefined, // live view (§2)
@@ -1093,8 +1121,18 @@ export async function loadAllFromMysql(): Promise<DatabaseSchema | null> {
           partyName: po.party_display || undefined, // live view (§2)
           // INTERNAL TRANSFER GRN (2026-12-15): flag + the sale that auto-issued it
           isInternal: Boolean(po.is_internal),
+          // PURCHASE ON SALE GRN (2026-12-18): a sale-line's auto-minted
+          // purchase GRN — same sourceSaleId FK, no transport mirror
+          isPurchaseOnSale: Boolean(po.is_purchase_on_sale),
           sourceSaleId: po.source_sale_id || undefined,
           sourceSaleNumber: po.source_sale_display || undefined, // live view (§2)
+          // TRANSPORT MIRROR (2026-12-18): the primary internal GRN's mirrored
+          // fleet-cost row — snapshots of its sale, hydrated from the columns
+          transportCharges: numOr(po.transport_charges) || undefined,
+          freightRatePerTonne: po.freight_rate_per_tonne !== null && po.freight_rate_per_tonne !== undefined ? numOr(po.freight_rate_per_tonne) : undefined,
+          freightGstRate: po.freight_gst_rate !== null && po.freight_gst_rate !== undefined ? numOr(po.freight_gst_rate) : undefined,
+          weightTonnes: po.weight_tonnes !== null && po.weight_tonnes !== undefined ? numOr(po.weight_tonnes) : undefined,
+          distanceKm: po.distance_km !== null && po.distance_km !== undefined ? numOr(po.distance_km) : undefined,
           date: po.date,
           status: po.status || 'pending',
           notes: po.notes || undefined,
@@ -1719,8 +1757,8 @@ export async function liveSyncParty(party: Party, isDelete = false) {
       await pool.query(
         // INTERNAL LOCATION PARTY (2026-12-15): the flag + its location FK ride
         // the row (§2 — the location's display name JOINs at read time)
-        `REPLACE INTO parties (id, name, trade_name, type, category, gstin, pan, contact_person, phone, email, address, payment_terms_days, credit_limit, opening_balance, opening_balance_type, current_balance, notes, is_internal, internal_location_id, is_active, created_by_id, updated_by_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `REPLACE INTO parties (id, name, trade_name, type, category, gstin, pan, contact_person, phone, email, address, payment_terms_days, credit_limit, opening_balance, opening_balance_type, current_balance, notes, is_internal, is_non_party, internal_location_id, is_active, created_by_id, updated_by_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           party.id,
           party.name,
@@ -1740,6 +1778,7 @@ export async function liveSyncParty(party: Party, isDelete = false) {
           party.currentBalance || 0,
           party.notes || null,
           (party as any).isInternal ? 1 : 0,
+          (party as any).isNonParty ? 1 : 0,
           (party as any).internalLocationId || null,
           party.isActive ? 1 : 0,
           (party as any).createdById || null,
@@ -1796,8 +1835,9 @@ export async function liveSyncItem(item: Item, isDelete = false) {
           tax_rate_gst, sale_price, purchase_price, opening_stock, opening_stock_price,
           opening_stock_date, technical_specs, remarks, is_active, current_stock,
           min_stock_level, max_capacity, last_stock_update, movements, attributes,
+          purchase_on_sale_enabled, purchase_on_sale_party_id, purchase_on_sale_rate, purchase_on_sale_gst_rate,
           created_by_id, updated_by_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           item.id,
           item.name,
@@ -1824,6 +1864,11 @@ export async function liveSyncItem(item: Item, isDelete = false) {
           // DYNAMIC ATTRIBUTES (serialized, 2026-11-16): the declared per-unit
           // key list (a trackable item's register schema)
           item.attributes && item.attributes.length > 0 ? JSON.stringify(item.attributes) : null,
+          // PURCHASE ON SALE (2026-12-18): the fixed vendor setup (§2 — ids only)
+          item.purchaseOnSaleEnabled ? 1 : 0,
+          item.purchaseOnSalePartyId || null,
+          item.purchaseOnSaleRate !== undefined && item.purchaseOnSaleRate !== null ? item.purchaseOnSaleRate : null,
+          item.purchaseOnSaleGstRate !== undefined && item.purchaseOnSaleGstRate !== null ? item.purchaseOnSaleGstRate : null,
           (item as any).createdById || null,
           (item as any).updatedById || null,
           item.createdAt || new Date().toISOString(),
@@ -1884,8 +1929,8 @@ export async function liveSyncTransaction(txn: Transaction, isDelete = false) {
         // DONE-BY AUDIT (2026-11-21): actor ids ride the row (created_by_id is
         // untouched by a re-run — REPLACE overwrites it, but the id comes from
         // the sandbox which preserves the original booking user).
-        `REPLACE INTO transactions (id, voucher_number, date, account_id, type, party_id, amount, payment_mode, reference_number, material_or_service, quantity_tonnes, description, status, due_date, created_by_id, updated_by_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `REPLACE INTO transactions (id, voucher_number, date, account_id, type, party_id, non_party_name, amount, payment_mode, reference_number, material_or_service, quantity_tonnes, description, status, due_date, created_by_id, updated_by_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           txn.id,
           txn.voucherNumber,
@@ -1893,6 +1938,9 @@ export async function liveSyncTransaction(txn: Transaction, isDelete = false) {
           txn.accountId || null,
           txn.type,
           txn.partyId,
+          // NON-PARTY receipt (2026-12-18): the typed bill-to snapshot rides
+          // the party-less voucher (§2 — no master to JOIN)
+          (txn as any).nonPartyName || null,
           txn.amount,
           txn.paymentMode || null,
           txn.referenceNumber || null,
@@ -1970,12 +2018,15 @@ export async function liveSyncSale(sale: Sale, isDelete = false) {
   try {
     await pool.query(
       // DONE-BY AUDIT (2026-11-21): actor ids ride the row (§2 — names at read).
-      `REPLACE INTO sales_orders (id, sale_number, party_id, date, status, notes, vehicle_id, driver_id, site_address, distance_km, weight_tonnes, vehicle_no, driver_name, transport_charges, freight_rate_per_tonne, freight_gst_rate, inventory_applied, cash_applied, is_invoiced, is_cancelled_rst, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, sold_to_location_id, internal_purchase_id, created_by_id, updated_by_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `REPLACE INTO sales_orders (id, sale_number, party_id, non_party_name, date, status, notes, vehicle_id, driver_id, site_address, distance_km, weight_tonnes, vehicle_no, driver_name, transport_charges, freight_rate_per_tonne, freight_gst_rate, inventory_applied, cash_applied, is_invoiced, is_cancelled_rst, is_non_rst, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, sold_to_location_id, internal_purchase_id, created_by_id, updated_by_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sale.id,
         sale.saleNumber,
         sale.partyId,
+        // NON-PARTY SALE (2026-12-18): the typed bill-to name; party_id stays
+        // NULL (§2 snapshot — a name without a master, no ledger)
+        (sale as any).nonPartyName || null,
         sale.date,
         sale.status || 'pending',
         sale.notes || null,
@@ -1997,6 +2048,8 @@ export async function liveSyncSale(sale: Sale, isDelete = false) {
         sale.cashApplied ? 1 : 0,
         (sale as any).isInvoiced ? 1 : 0,
         (sale as any).isCancelledRst ? 1 : 0,
+        // NON-RST SALE (2026-12-18)
+        (sale as any).isNonRst ? 1 : 0,
         (sale as any).settlementType || null,
         sale.settlementAccountId || null,
         sale.paymentMode || null,
@@ -2041,13 +2094,15 @@ export async function liveSyncSaleItems(saleId: string, items: SalesOrderItem[],
     }
     for (const li of items || []) {
       await pool.query(
-        `REPLACE INTO sales_order_items (id, sale_id, sales_order_stage_id, item_id, unit_id, quantity, rate, gst_rate, location_id, item_notes, weight_tonnes, unit_ids, produce_direct)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `REPLACE INTO sales_order_items (id, sale_id, sales_order_stage_id, item_id, non_inventory_name, unit_id, quantity, rate, gst_rate, location_id, item_notes, weight_tonnes, unit_ids, produce_direct, purchase_on_sale)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           li.id,
           saleId,
           li.stageId || null,
           li.itemId,
+          // NON-INVENTORY LINE (2026-12-18): the typed no-ledger item name
+          ((li as any).nonInventoryName || null),
           li.unitId || null,
           numOr(li.quantity),
           numOr(li.rate),
@@ -2057,6 +2112,8 @@ export async function liveSyncSaleItems(saleId: string, items: SalesOrderItem[],
           li.weightTonnes !== undefined && li.weightTonnes !== null ? numOr(li.weightTonnes) : null,
           Array.isArray(li.unitIds) && li.unitIds.length > 0 ? JSON.stringify(li.unitIds) : null,
           li.produceDirect ? 1 : 0,
+          // Tri-state line toggle: true=1, false=0, null=undefined/legacy
+          (li as any).purchaseOnSale === true ? 1 : ((li as any).purchaseOnSale === false ? 0 : null),
         ]
       );
     }
@@ -2205,8 +2262,10 @@ export async function liveSyncPurchase(purchase: Purchase, isDelete = false) {
   try {
     await pool.query(
       // DONE-BY AUDIT (2026-11-21): actor ids ride the row (§2 — names at read).
-      `REPLACE INTO purchase_orders (id, purchase_number, party_id, date, status, notes, inventory_applied, cash_applied, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, is_internal, source_sale_id, created_by_id, updated_by_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      // TRANSPORT MIRROR (2026-12-18): the primary internal GRN's mirrored
+      // fleet-cost row (numeric snapshots of its sale — §2 exception 3).
+      `REPLACE INTO purchase_orders (id, purchase_number, party_id, date, status, notes, inventory_applied, cash_applied, settlement_type, settlement_account_id, payment_mode, invoice_voucher_id, settlement_voucher_id, settled_amount, settled_date, is_internal, is_purchase_on_sale, source_sale_id, transport_charges, freight_rate_per_tonne, freight_gst_rate, weight_tonnes, distance_km, created_by_id, updated_by_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         purchase.id,
         purchase.purchaseNumber,
@@ -2224,7 +2283,14 @@ export async function liveSyncPurchase(purchase: Purchase, isDelete = false) {
         purchase.settledAmount !== undefined && purchase.settledAmount !== null ? purchase.settledAmount : null,
         purchase.settledDate || null,
         (purchase as any).isInternal ? 1 : 0,
+        // PURCHASE ON SALE (2026-12-18): the sale-line auto-GRN flag
+        (purchase as any).isPurchaseOnSale ? 1 : 0,
         (purchase as any).sourceSaleId || null,
+        Number((purchase as any).transportCharges) || 0,
+        (purchase as any).freightRatePerTonne !== undefined && (purchase as any).freightRatePerTonne !== null && Number((purchase as any).freightRatePerTonne) > 0 ? Number((purchase as any).freightRatePerTonne) : null,
+        (purchase as any).freightGstRate !== undefined && (purchase as any).freightGstRate !== null && Number((purchase as any).freightGstRate) > 0 ? Number((purchase as any).freightGstRate) : null,
+        (purchase as any).weightTonnes !== undefined && (purchase as any).weightTonnes !== null && Number((purchase as any).weightTonnes) > 0 ? Number((purchase as any).weightTonnes) : null,
+        (purchase as any).distanceKm !== undefined && (purchase as any).distanceKm !== null && Number((purchase as any).distanceKm) > 0 ? Number((purchase as any).distanceKm) : null,
         (purchase as any).createdById || null,
         (purchase as any).updatedById || null,
         purchase.createdAt || new Date().toISOString(),

@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
 import {
   ArrowLeft, Pencil, Package, Wrench, Warehouse, Layers, IndianRupee,
-  Calendar, MapPin, Paperclip, LayoutDashboard, Scale,
+  Calendar, MapPin, Paperclip, LayoutDashboard, Scale, ShoppingCart, Loader2,
 } from 'lucide-react';
-import { Item, ItemCategory, StockMovementLog } from '../../types';
+import { Item, ItemCategory, Party, StockMovementLog } from '../../types';
 import { EntityDocumentsSection } from '../common/EntityDocumentsSection';
+import { NonPartyBadge } from '../common/NonPartyBadge';
 import { formatDateTime } from '../../utils/formatters';
+import { cloudStore as localDb } from '../../services/cloudStore';
+import { PurchaseOnSaleConfigureModal } from './PurchaseOnSaleConfigureModal';
 
 /** Stage chips for movement rows — LADDER TERMS (user rule): dispatches read
  *  "Sales Order", inwards read "Goods Receiving", production rows read their
@@ -35,6 +38,8 @@ const MOVEMENT_CHIPS: Record<string, { label: string; cls: string }> = {
 interface ItemDetailPageProps {
   item: Item;
   category?: ItemCategory;
+  /** The parties directory — the purchase-on-sale vendor picker reads it */
+  parties?: Party[];
   currencySymbol: string;
   onBack: () => void;
   /** Open the item's add/edit form (ItemsView: handleEdit) */
@@ -79,9 +84,39 @@ const docIdOfMovement = (mov: StockMovementLog): string => {
  * and the item's documents. LIVE with syncs — the parent re-renders on every
  * cloudStore tick, so a saved movement shows up in place.
  */
-export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit }: ItemDetailPageProps) {
+export function ItemDetailPage({ item, category, parties = [], currencySymbol, onBack, onEdit }: ItemDetailPageProps) {
   // User rule: landing on the item profile opens the Movements tab first.
   const [activeTab, setActiveTab] = useState<'overview' | 'movements' | 'documents'>('movements');
+
+  // ---------- PURCHASE ON SALE (2026-12-18) ----------
+  // The tab strip's right end carries the toggle (OFF by default, per item) +
+  // its Configure button. Enabling ALWAYS opens the config modal first — the
+  // config (vendor + price + GST) is required before the switch can stay ON
+  // (user decision); the save applies the toggle WITH the config in ONE
+  // awaited write so the server's validation reaches the user. Disabling
+  // writes straight through (the config rides on for a later re-enable).
+  const [posModalOpen, setPosModalOpen] = useState(false);
+  const [posDisabling, setPosDisabling] = useState(false);
+  const posEnabled = Boolean((item as any).purchaseOnSaleEnabled);
+
+  const handlePosToggle = async (next: boolean) => {
+    if (next) {
+      setPosModalOpen(true); // the modal's save configures + enables
+      return;
+    }
+    setPosDisabling(true);
+    try {
+      await localDb.saveItemPurchaseOnSale(item.id, { purchaseOnSaleEnabled: false });
+    } catch (e: any) {
+      window.alert(`Could not disable purchase on sale: ${e?.message || 'server error'}`);
+    } finally {
+      setPosDisabling(false);
+    }
+  };
+
+  const handlePosSave = async (updates: Partial<Item>) => {
+    await localDb.saveItemPurchaseOnSale(item.id, updates);
+  };
 
   const isProduct = item.type === 'product';
   const costPrice = item.openingStockPrice || item.purchasePrice || 0;
@@ -268,31 +303,90 @@ export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit 
         />
       </div>
 
-      {/* 3. SECTION TABS */}
-      <div className="flex items-center gap-1.5 flex-wrap">
-        {TABS.map((t) => {
-          const TIcon = t.icon;
-          const active = activeTab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setActiveTab(t.id)}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all border ${
-                active
-                  ? 'bg-[var(--color-primary)] text-[var(--color-on-primary)] border-[var(--color-primary)] shadow-xs'
-                  : 'bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface-variant)] border-[var(--color-outline-variant)] hover:text-[var(--color-on-surface)]'
-              }`}
-            >
-              <TIcon className="w-3.5 h-3.5" />
-              {t.label}
-              {t.count !== undefined && (
-                <span className={`text-[9px] px-1.5 py-0.5 rounded-full ${active ? 'bg-white/25' : 'bg-[var(--color-surface-container-high)]'}`}>{t.count}</span>
-              )}
-            </button>
-          );
-        })}
+      {/* 3. SECTION TABS — the purchase-on-sale toggle sits at the strip's
+          right end (products only; stock items are the ones that purchase) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {TABS.map((t) => {
+            const TIcon = t.icon;
+            const active = activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTab(t.id)}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all border ${
+                  active
+                    ? 'bg-[var(--color-primary)] text-[var(--color-on-primary)] border-[var(--color-primary)] shadow-xs'
+                    : 'bg-[var(--color-surface-container-lowest)] text-[var(--color-on-surface-variant)] border-[var(--color-outline-variant)] hover:text-[var(--color-on-surface)]'
+                }`}
+              >
+                <TIcon className="w-3.5 h-3.5" />
+                {t.label}
+                {t.count !== undefined && (
+                  <span className={`text-[9px] px-1.5 py-0.5 rounded-full ${active ? 'bg-white/25' : 'bg-[var(--color-surface-container-high)]'}`}>{t.count}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        {isProduct && (
+          <div className="flex items-center gap-2.5 rounded-full border border-[var(--color-outline-variant)] bg-[var(--color-surface-container-lowest)] pl-3.5 pr-2 py-1.5">
+            <label className="flex items-center gap-2 cursor-pointer select-none" title={
+              posEnabled
+                ? 'Purchase on sale is ON for this item — every sale order auto-creates its purchase GRN. Toggle off to stop.'
+                : 'Toggle on and configure: every sale order of this item auto-creates a purchase GRN from its fixed vendor.'
+            }>
+              <span className={`text-[10px] font-black uppercase tracking-wider ${posEnabled ? 'text-[var(--color-primary)]' : 'text-[var(--color-on-surface-variant)]'}`}>
+                Enable Purchase on Sale
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={posEnabled}
+                disabled={posDisabling}
+                onClick={() => handlePosToggle(!posEnabled)}
+                className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                  posEnabled ? 'bg-[var(--color-primary)]' : 'bg-[var(--color-surface-container-highest)]'
+                } ${posDisabling ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ease-in-out ${
+                    posEnabled ? 'translate-x-4' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </label>
+            {posEnabled && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setPosModalOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-bold bg-[var(--color-secondary-container)] hover:opacity-90 text-[var(--color-on-secondary-container)] transition-all shrink-0"
+                  title="Edit the fixed vendor / price / GST this item's auto GRNs book against"
+                >
+                  <ShoppingCart className="w-3 h-3" />
+                  Configure
+                </button>
+                <span className="hidden lg:inline text-[9px] font-semibold text-[var(--color-on-surface-variant)] whitespace-nowrap">
+                  {parties.find((p) => p.id === (item as any).purchaseOnSalePartyId)?.name || '—'} ·
+                  {' '}₹{(Number((item as any).purchaseOnSaleRate) || 0).toLocaleString('en-IN')} ·
+                  {' '}GST {(Number((item as any).purchaseOnSaleGstRate) || 0)}%
+                </span>
+              </>
+            )}
+          </div>
+        )}
       </div>
+
+      {posModalOpen && (
+        <PurchaseOnSaleConfigureModal
+          item={item}
+          parties={parties}
+          onClose={() => setPosModalOpen(false)}
+          onSave={handlePosSave}
+        />
+      )}
 
       {/* 4a. OVERVIEW — every master field the edit form carries */}
       {activeTab === 'overview' && (
@@ -439,8 +533,12 @@ export function ItemDetailPage({ item, category, currencySymbol, onBack, onEdit 
                               stock moved to/from (all resolved by the server
                               on the ledger row). */}
                           <td className="py-2.5 px-3">
-                            <span className="font-semibold text-[var(--color-on-surface)] block max-w-[180px] truncate" title={mov.sourcePartyOrBatch}>
-                              {mov.sourcePartyOrBatch || '—'}
+                            <span className="flex items-center gap-1.5 max-w-[220px]">
+                              {/* NON-PARTY (2026-12-18): badge before a non-party sale's name */}
+                              {mov.sourceIsNonParty && mov.sourcePartyOrBatch && <NonPartyBadge />}
+                              <span className="font-semibold text-[var(--color-on-surface)] block truncate" title={mov.sourcePartyOrBatch}>
+                                {mov.sourcePartyOrBatch || '—'}
+                              </span>
                             </span>
                             {mov.type === 'diesel_issue' || mov.type === 'diesel_issue_reversal' ? (
                               // Diesel fills: the subtext is ONLY the label —

@@ -78,7 +78,9 @@ function AppContent() {
   // sale-to-location transfers and their auto GRNs — hidden from the business
   // pickers (businessParties) and rendered in the Parties module's dedicated
   // LOCATIONS tab with their transfer ledgers.
-  const businessParties = useMemo(() => parties.filter((p) => !p.isInternal), [parties]);
+  // NON-PARTY HOLDERS (2026-12-18) are hidden the same way — one per non-party
+  // sale, they exist only so its name resolves; never listed or pickable.
+  const businessParties = useMemo(() => parties.filter((p) => !p.isInternal && !p.isNonParty), [parties]);
   const locationParties = useMemo(() => parties.filter((p) => p.isInternal), [parties]);
 
   const [activeTab, setActiveTab] = useState<NavigationTab>('dashboard');
@@ -648,6 +650,7 @@ function AppContent() {
               adjustments={adjustments}
               transactions={transactions}
               orders={orders}
+              sales={sales}
               employeePayments={employeePayments}
               employeeLedgerTransactions={employeeLedgerTransactions}
               vehicleEmiEntries={vehicleEmiEntries}

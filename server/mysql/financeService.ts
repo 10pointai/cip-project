@@ -29,6 +29,8 @@ function mapTransactionRow(t: any): Transaction {
     type: t.type,
     partyId: t.party_id,
     partyName: t.party_display,
+    // NON-PARTY receipt (2026-12-18): the typed bill-to snapshot (party_id NULL)
+    nonPartyName: t.non_party_name || undefined,
     partyType: (t.party_type || 'customer') as any,
     amount: parseNum(t.amount),
     paymentMode: t.payment_mode || undefined,
@@ -112,6 +114,8 @@ function mapPartyRow(p: any): Party {
     // of the directory and every business picker (they exist only to face the
     // books in sale-to-location transfers)
     isInternal: Boolean(p.is_internal),
+    // NON-PARTY HOLDER (2026-12-18): hidden one-per-sale name holder
+    isNonParty: Boolean(p.is_non_party),
     internalLocationId: p.internal_location_id || undefined,
     createdAt: p.created_at,
     updatedAt: p.updated_at,
@@ -156,14 +160,22 @@ export async function fetchTransactionsDirect(filter: { partyId?: string; type?:
 
   // partyName AND accountName are LIVE VIEWS (Golden Rule §2): JOIN the
   // parties / cash_bank_accounts masters at read time so renames update every
-  // voucher display. No name copies are stored on the row.
-  let sql = `SELECT t.*, p.name AS party_display, acc.name AS account_display
+  // voucher display. No name copies are stored on the row. LEFT JOIN on
+  // parties: a NON-PARTY sale's receipt (2026-12-18) carries party_id NULL —
+  // it must stay in the stream (only an explicit partyId filter excludes it).
+  // NON-PARTY receipts (2026-12-18): the typed name comes from the voucher's
+  // own snapshot, else from the sale whose settlement voucher it is.
+  let sql = `SELECT t.*, p.name AS party_display, acc.name AS account_display,
+                    COALESCE(t.non_party_name, nps.non_party_name) AS non_party_name
              FROM transactions t
-             INNER JOIN parties p ON p.id = t.party_id
-             LEFT JOIN cash_bank_accounts acc ON acc.id = t.account_id`;
+             LEFT JOIN parties p ON p.id = t.party_id
+             LEFT JOIN cash_bank_accounts acc ON acc.id = t.account_id
+             LEFT JOIN sales_orders nps ON nps.settlement_voucher_id = t.id AND t.party_id IS NULL`;
   const params: any[] = [];
 
   if (filter.partyId) {
+    // A party's ledger excludes party-less rows by definition (non-party
+    // receipts belong to no ledger).
     sql += ' AND t.party_id = ?';
     params.push(filter.partyId);
   }
@@ -190,10 +202,12 @@ export async function fetchTransactionByIdDirect(id: string): Promise<Transactio
   }
   // JOIN-resolved read model (party/account names live via masters — §2)
   const row = await executeMysqlOne(
-    `SELECT t.*, p.name AS party_display, acc.name AS account_display
+    `SELECT t.*, p.name AS party_display, acc.name AS account_display,
+            COALESCE(t.non_party_name, nps.non_party_name) AS non_party_name
      FROM transactions t
      LEFT JOIN parties p ON p.id = t.party_id
      LEFT JOIN cash_bank_accounts acc ON acc.id = t.account_id
+     LEFT JOIN sales_orders nps ON nps.settlement_voucher_id = t.id AND t.party_id IS NULL
      WHERE t.id = ?`,
     [id]
   );

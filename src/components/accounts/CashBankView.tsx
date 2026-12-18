@@ -45,7 +45,9 @@ import {
   EmployeeLedgerTransaction,
   VehicleEmiEntry,
   VehicleExpenseEntry,
+  Sale,
 } from '../../types';
+import { NonPartyBadge } from '../common/NonPartyBadge';
 import { formatCurrency, formatDate, formatDateTime } from '../../utils/formatters';
 import { formatLedgerBalance } from '../parties/partyStatement';
 import { cloudStore as localDb } from '../../services/cloudStore';
@@ -63,6 +65,9 @@ interface CashBankViewProps {
   adjustments: AccountAdjustment[];
   transactions: Transaction[];
   orders?: Order[];
+  /** NON-PARTY receipts (2026-12-18): the sales list resolves the typed bill-to
+   *  name for a party-less receipt whose voucher carries no name snapshot. */
+  sales?: Sale[];
   /** payroll payouts — every payment carries its accountId and shows as money-out */
   employeePayments?: EmployeePayment[];
   employeeLedgerTransactions?: EmployeeLedgerTransaction[];
@@ -85,6 +90,7 @@ export function CashBankView({
   adjustments,
   transactions,
   orders,
+  sales = [],
   employeePayments,
   employeeLedgerTransactions,
   vehicleEmiEntries,
@@ -259,6 +265,8 @@ export function CashBankView({
       createdAt: string;
       runningBalance: number;
       recordedBy?: string;
+      /** NON-PARTY (2026-12-18): the row's name belongs to a non-party sale */
+      nonParty?: boolean;
     }> = [];
 
     // 1. Transactions (Payment in / out / sale / purchase)
@@ -266,17 +274,32 @@ export function CashBankView({
       .filter((t) => t.accountId === selectedAccountId && t.status !== 'cancelled')
       .forEach((t) => {
         const isCredit = t.type === 'payment_in' || t.type === 'sale_invoice';
+        // NON-PARTY receipts (2026-12-18): the voucher names the TYPED bill-to
+        // entity (there is no party behind a party-less receipt)
+        // Fallback: the sale whose receipt this is (settlement voucher FK, else
+        // its document number on a party-less receipt).
+        const ownerSale = !t.partyId && !t.nonPartyName
+          ? sales.find((s) => s.settlementVoucherId === t.id) ||
+            sales.find((s) => (s as any).nonPartyName && (s.saleNumber === t.referenceNumber ||
+              (s.stages || []).some((st) => st.stageNumber === t.referenceNumber)))
+          : undefined;
+        const holderSale = t.partyId
+          ? sales.find((s) => (s as any).nonPartyName && (s.settlementVoucherId === t.id || s.invoiceVoucherId === t.id || s.partyId === t.partyId))
+          : undefined;
+        const isNonPartyRow = Boolean(t.nonPartyName || (ownerSale as any)?.nonPartyName || holderSale);
+        const displayParty = t.nonPartyName || t.partyName || (ownerSale as any)?.nonPartyName || (t.referenceNumber ? `Sale ${t.referenceNumber}` : `Voucher ${t.voucherNumber}`);
         list.push({
           id: t.id,
           date: t.date,
           type: isCredit ? 'payment_in' : 'payment_out',
-          title: `${t.partyName} (${t.type === 'payment_in' ? 'Receipt' : t.type === 'payment_out' ? 'Payment' : t.type.replace('_', ' ').toUpperCase()})`,
+          title: `${displayParty} (${t.type === 'payment_in' ? 'Receipt' : t.type === 'payment_out' ? 'Payment' : t.type.replace('_', ' ').toUpperCase()})`,
           description: t.description || `Voucher ${t.voucherNumber}`,
           referenceNumber: t.referenceNumber || t.voucherNumber,
           moneyIn: isCredit ? Number(t.amount) : 0,
           moneyOut: !isCredit ? Number(t.amount) : 0,
           createdAt: t.createdAt,
           recordedBy: t.createdByName,
+          nonParty: isNonPartyRow,
         });
       });
 
@@ -469,7 +492,7 @@ export function CashBankView({
     }
 
     return sorted;
-  }, [selectedAccountId, selectedAccount, transactions, transfers, adjustments, orders, employeeLedgerTransactions, vehicleEmiEntries, vehicleExpenses]);
+  }, [selectedAccountId, selectedAccount, transactions, sales, transfers, adjustments, orders, employeeLedgerTransactions, vehicleEmiEntries, vehicleExpenses]);
 
   // Handle CSV Export
   const handleExportCSV = () => {
@@ -1359,7 +1382,11 @@ export function CashBankView({
                         {formatDateTime(item.createdAt, 'dash')}
                       </td>
                       <td className="py-3 px-4">
-                        <div className="font-bold text-[var(--color-on-surface)]">{item.title}</div>
+                        <div className="flex items-center gap-1.5">
+                          {/* NON-PARTY (2026-12-18): badge before a non-party sale's name */}
+                          {item.nonParty && <NonPartyBadge />}
+                          <span className="font-bold text-[var(--color-on-surface)]">{item.title}</span>
+                        </div>
                         <div className="text-[11px] text-[var(--color-on-surface-variant)]">{item.description}</div>
                       </td>
                       <td className="py-3 px-4 font-mono text-[var(--color-on-surface-variant)]">

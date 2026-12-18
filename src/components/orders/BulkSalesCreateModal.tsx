@@ -44,6 +44,16 @@ interface BulkItemLine {
    *  line's output (never enters stock) */
   produceDirect?: boolean;
   production?: BulkRunConfig;
+  /** PURCHASE ON SALE (2026-12-18): the line's per-line toggle, mirrored next
+   *  to Produce — true mints the item's configured purchase GRN with the
+   *  eventual sale, false opts this line out (DEFAULTS ON when the item
+   *  carries the enabled purchase-on-sale config; undefined = item not
+   *  configured — no toggle, no GRN regardless). */
+  purchaseOnSale?: boolean;
+  /** NON-INVENTORY ITEM (2026-12-18): a TYPED item not in the catalog — the
+   *  name rides the document only (no stock, no ledger); defined (even '') =
+   *  the line is in non-inventory mode with the name input showing. */
+  nonInventoryName?: string;
 }
 
 /** One draft document: its own stage type, date, party, item LINES (one or
@@ -64,8 +74,14 @@ interface BulkDoc {
    *  is a stock location, not a party — the goods transfer FROM the line
    *  locations TO this location (always on credit; the GRN is auto-issued).
    *  The picker token `loc:<locationId>` flips the row. */
-  partyKind: 'party' | 'location';
+  partyKind: 'party' | 'location' | 'nonparty';
   locationId: string;
+  /** NON-PARTY SALE (2026-12-18): the recipient is a TYPED entity that is not
+   *  a party in the database — a bill-to name for invoicing only (no ledger).
+   *  partyId stays empty and the doc's money MUST settle into a Cash/Bank
+   *  account (credit is refused — server + UI both enforce it). The picker
+   *  token `__nonparty__` flips the row. */
+  nonPartyName?: string;
   /** Compulsory fleet vehicle attachment (same rule as the Add Sale form) */
   vehicleId: string;
   /** DISPATCH DRIVER (2026-12-17, optional Select Driver column): one of the
@@ -179,6 +195,10 @@ interface BulkSalesCreateModalProps {
    *  chosen Cash/Bank account for a money-stage document's grand total
    *  (the sale itself stays on the credit flow). */
   onAutoPaymentIn?: (pay: { partyId: string; amount: number; date: string; accountId: string; paymentMode?: string; saleNumber?: string }) => void;
+  /** NON-RST SALES (2026-12-18): 'nonrst' = sales orders numbered SO-YYYY-NNNN
+   *  with NO dispatch trip (no vehicle / driver / weight / distance / site /
+   *  fleet cost / transport). Sales Order stage only. Default 'rst'. */
+  saleKind?: 'rst' | 'nonrst';
 }
 
 export function BulkSalesCreateModal({
@@ -192,7 +212,9 @@ export function BulkSalesCreateModal({
   onAddSale,
   onQuickCreateParty,
   onAutoPaymentIn,
+  saleKind = 'rst',
 }: BulkSalesCreateModalProps) {
+  const isNonRst = saleKind === 'nonrst';
   const [docs, setDocs] = useState<BulkDoc[]>([]);
   const [error, setError] = useState<string | null>(null);
   // CREATE CANCELLED RST (2026-12-17): batch-level toggle, DISABLED by
@@ -200,7 +222,9 @@ export function BulkSalesCreateModal({
   // entry — the only captured inputs are Type (fixed to Sales Order), REF/RST
   // and Date; the entry books NO ledger voucher, NO stock movement and NO
   // party, and is FROZEN forever (no edit/stage/delete afterwards).
-  const [cancelledRstMode, setCancelledRstMode] = useState(false);
+  const [cancelledRstModeRaw, setCancelledRstMode] = useState(false);
+  // Cancelled RST is an RST-only registration — never in the Non-RST grid.
+  const cancelledRstMode = cancelledRstModeRaw && !isNonRst;
   const [isPasteOpen, setIsPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [pasteReport, setPasteReport] = useState<{ ok: number; badParties: string[]; badItems: string[] } | null>(null);
@@ -348,6 +372,21 @@ export function BulkSalesCreateModal({
     }
   };
 
+  // PURCHASE ON SALE (2026-12-18): whether this item's line CAN mint its
+  // configured purchase GRN — the item master carries the enabled toggle +
+  // a complete vendor config (the same gate the auto-mint enforces server-side)
+  const posConfigured = (itemId: string) => {
+    const it = items.find((p) => p.id === itemId);
+    return Boolean(it && it.purchaseOnSaleEnabled && (it as any).purchaseOnSalePartyId);
+  };
+
+  const toggleLinePurchase = (doc: BulkDoc, line: BulkItemLine) => {
+    if (!posConfigured(line.itemId)) return; // unconfigured item — the toggle renders plain
+    // An OFF→ON click re-arms the line (the default-ON semantics carry true);
+    // ON→OFF is the explicit per-line opt-out (the payload sends false).
+    patchLine(doc.id, line.id, { purchaseOnSale: !line.purchaseOnSale });
+  };
+
   const setLineIngredientSource = (doc: BulkDoc, line: BulkItemLine, ingredientItemId: string, locationName: string) => {
     const base = line.production || defaultRunConfig(line.itemId, doc.date) || { date: doc.date, supervisorName: '', temperature: '', notes: '', sources: {} };
     patchLine(doc.id, line.id, {
@@ -381,7 +420,8 @@ export function BulkSalesCreateModal({
     }
     return docs.map((doc) => {
       let prefix = PREFIX_BY_STAGE[doc.stage] || 'SO';
-      if (doc.stage === 'sales_order') prefix = 'RST';
+      // NON-RST (2026-12-18): sales orders take SO-YYYY-NNNN, not the RST serial
+      if (doc.stage === 'sales_order') prefix = isNonRst ? 'SO' : 'RST';
       let n = nextForPrefix.get(prefix) || (prefix === 'RST' ? serialStart + 1 : 1);
       while (used.has(mk(prefix, n))) n++;
       const num = mk(prefix, n);
@@ -442,8 +482,9 @@ export function BulkSalesCreateModal({
     if (veh.nightDriverId) out.push({ value: veh.nightDriverId, label: veh.nightDriverName || 'Night driver', sub: 'Night shift driver' });
     return out;
   };
+  // NON-RST (2026-12-18): no transport — the doc total never carries fleet cost
   const fleetCostOf = (doc: BulkDoc) =>
-    doc.includeTransport && !isOutsourcedDoc(doc)
+    !isNonRst && doc.includeTransport && !isOutsourcedDoc(doc)
       ? round2(toNum(doc.weight) * toNum(doc.distanceKm) * toNum(doc.freightRate))
       : 0;
   const fleetGstOf = (doc: BulkDoc) =>
@@ -478,6 +519,26 @@ export function BulkSalesCreateModal({
 
   const handleLineChange = (doc: BulkDoc, line: BulkItemLine, field: keyof BulkItemLine, value: string) => {
     if (field === 'itemId') {
+      // NON-INVENTORY ITEM (2026-12-18): the picker's last option flips the
+      // line to the typed-name mode — the name input replaces the item picker
+      // (rate/GST/qty stay the row's own; the line carries NO stock effects:
+      // no dispatch location, no produce toggle, no purchase toggle). The GST
+      // defaults to 0% (user request — an empty "--" cell reads as locked).
+      if (value === '__nonitem__') {
+        patchLine(doc.id, line.id, {
+          itemId: '', itemRaw: undefined, nonInventoryName: '',
+          // GST defaults to 0% (user request — an empty "--" cell reads
+          // as locked); qty/rate already typed are kept.
+          gstRate: '0',
+          produceDirect: false, production: undefined, purchaseOnSale: undefined,
+        });
+        return;
+      }
+      // Back to a CATALOG item: drop the non-inventory mode entirely.
+      if (line.nonInventoryName !== undefined) {
+        patchLine(doc.id, line.id, { ...emptyItemLine(), id: line.id, itemId: value });
+        return;
+      }
       const prod = productItems.find((p) => p.id === value);
       const patch: Partial<BulkItemLine> = { itemId: value, itemRaw: undefined };
       if (prod) {
@@ -495,6 +556,11 @@ export function BulkSalesCreateModal({
       const cfg = defaultRunConfig(value, doc.date);
       patch.produceDirect = Boolean(cfg);
       patch.production = cfg;
+      // PURCHASE ON SALE (2026-12-18): the line toggle mirrors Produce's
+      // default-ON rule — a configured item's line starts ON (its GRN mints
+      // with the sale); an unconfigured item's line carries undefined (the
+      // toggle renders plain "—" and no GRN posts regardless).
+      patch.purchaseOnSale = posConfigured(value) ? true : undefined;
       patchLine(doc.id, line.id, patch);
       return;
     }
@@ -740,10 +806,26 @@ export function BulkSalesCreateModal({
       // RECIPIENT: a party (picker selection OR a new party typed inline —
       // partyRaw is that new legal name, created at save before the document,
       // a blank inline input is a validation error), OR a stock LOCATION
-      // (SALE TO A LOCATION, internal transfer — 2026-12-15).
+      // (SALE TO A LOCATION, internal transfer — 2026-12-15), OR a NON-PARTY
+      // (2026-12-18: a typed bill-to name with no ledger; its money settles
+      // into a bank account — credit is refused).
+      const isNonPartyDoc = doc.partyKind === 'nonparty';
       const isNewPartyName = doc.partyKind === 'party' && !doc.partyId && doc.partyRaw !== undefined;
       const isLocationSale = doc.partyKind === 'location';
-      if (isLocationSale) {
+      if (isNonPartyDoc) {
+        if (!doc.nonPartyName?.trim()) {
+          setError(`Document ${i + 1} (${num}): Type the non-party entity's name (or pick a party from the list).`);
+          return;
+        }
+        if (doc.stage !== 'quotation') {
+          // NON-PARTY (2026-12-18, user rule): no credit, ever — a bank
+          // account is COMPULSORY (never preselected; the server refuses too).
+          if (!activeAccounts.some((a) => a.id === doc.paymentValue)) {
+            setError(`Document ${i + 1} (${num}): Non-party sales cannot be booked on credit — you have to select a bank account for this sales order.`);
+            return;
+          }
+        }
+      } else if (isLocationSale) {
         if (!doc.locationId) {
           setError(`Document ${i + 1} (${num}): Please select the destination location.`);
           return;
@@ -775,7 +857,8 @@ export function BulkSalesCreateModal({
       // derives from this attachment. Quotation-stage documents ship without
       // one (same rule as the single-create form; the vehicle attaches when
       // the quotation advances).
-      if (doc.stage !== 'quotation') {
+      // NON-RST (2026-12-18): no dispatch trip — no vehicle required.
+      if (!isNonRst && doc.stage !== 'quotation') {
       if (doc.vehicleId === '__out__') {
         if (!doc.outsourcedNo.trim()) {
           setError(`Document ${i + 1} (${num}): Enter the outsourced vehicle number.`);
@@ -803,7 +886,14 @@ export function BulkSalesCreateModal({
         }
       }
       }
-      const validLines = doc.items.filter((l) => l.itemId && Number(l.quantity) > 0 && Number(l.rate) > 0);
+      // NON-INVENTORY lines (a typed name ride in the line's nonInventoryName)
+      // are valid lines too — no catalog item, no location, no produce/purchase.
+      const isNonInvLine = (l: BulkItemLine) => l.nonInventoryName !== undefined;
+      const validLines = doc.items.filter((l) =>
+        (isNonInvLine(l)
+          ? l.nonInventoryName && Number(l.quantity) > 0 && Number(l.rate) > 0
+          : l.itemId && Number(l.quantity) > 0 && Number(l.rate) > 0)
+      );
       if (validLines.length === 0) {
         setError(`Document ${i + 1} (${num}): Add at least one valid item with a quantity and rate greater than zero.`);
         return;
@@ -865,9 +955,11 @@ export function BulkSalesCreateModal({
       // deducts from. Quotation documents dispatch nothing — a location
       // there stays optional (the picks happen when the SO stage is issued).
       // Produce-direct lines post no outward dispatch; asset lines ship
-      // register units — both are exempt.
+      // register units — both are exempt. NON-INVENTORY lines (2026-12-18)
+      // move no stock at all — they are exempt too.
       if (doc.stage !== 'quotation') {
         const missingLocLine = validLines.find((l) => {
+          if (isNonInvLine(l)) return false;
           const prod = items.find((it) => it.id === l.itemId);
           return prod?.type !== 'asset' && !l.produceDirect && !l.locationName?.trim();
         });
@@ -882,7 +974,7 @@ export function BulkSalesCreateModal({
         return;
       }
       // Transport-cost inclusion needs its computation basis (w × d × rate)
-      if (doc.includeTransport && !isOutsourcedDoc(doc)) {
+      if (!isNonRst && doc.includeTransport && !isOutsourcedDoc(doc)) {
         if (!(Number(doc.weight) > 0) || !(Number(doc.distanceKm) > 0)) {
           setError(`Document ${i + 1} (${num}): Including Transport Cost needs the doc weight (MT) and distance (km).`);
           return;
@@ -940,17 +1032,47 @@ export function BulkSalesCreateModal({
     docs.forEach((doc, i) => {
       // SALE TO A LOCATION rows book via the soldToLocationId FK only
       const isLocationSale = doc.partyKind === 'location';
+      // NON-PARTY rows book against the typed bill-to name (no ledger) —
+      // their money settles into the chosen bank account via the stage flow
+      const isNonPartyRow = doc.partyKind === 'nonparty';
       // Party id: a picker selection, or the id minted for this row's new
       // party a moment ago
       const resolvedPartyId = doc.partyId || createdPartyByDoc.get(doc.id) || '';
       const itemsList = doc.items
-        .filter((l) => l.itemId && Number(l.quantity) > 0 && Number(l.rate) > 0)
+        .filter((l) =>
+          l.nonInventoryName !== undefined
+            ? l.nonInventoryName && Number(l.quantity) > 0 && Number(l.rate) > 0
+            : l.itemId && Number(l.quantity) > 0 && Number(l.rate) > 0)
         .map((line) => {
+          // NON-INVENTORY ITEM (2026-12-18): a typed no-ledger line — the
+          // name/qty/rate/GST ride the document; everything stock-related is
+          // undefined (no dispatch, no produce run, no purchase GRN).
+          if (line.nonInventoryName !== undefined) {
+            return {
+              nonInventoryName: line.nonInventoryName.trim(),
+              itemId: undefined,
+              quantity: Number(line.quantity),
+              rate: Number(line.rate),
+              gstRate: Number(line.gstRate) || 0,
+              locationName: undefined,
+              produceDirect: undefined,
+              purchaseOnSale: undefined,
+              production: undefined,
+            };
+          }
           // PRODUCE & SELL DIRECTLY: the run config rides the payload once —
           // the server records it on the sale-bound run (recipe auto-resolved
           // by item, qty locked, sourcing locations)
           const runMix = line.produceDirect ? activeMixByItem.get(line.itemId) : undefined;
           const runSrcs: Record<string, string> = line.production?.sources || {};
+          // PURCHASE ON SALE (2026-12-18): the line toggle rides the payload
+          // explicitly — true/false for a configured item (false = the line's
+          // explicit opt-out; the server never mints it), undefined for
+          // produced / location-transfer / unconfigured lines.
+          const purchaseWanted =
+            !runMix && !isLocationSale && posConfigured(line.itemId)
+              ? line.purchaseOnSale === false ? false : true
+              : undefined;
           return {
             itemId: line.itemId,
             quantity: Number(line.quantity),
@@ -962,6 +1084,7 @@ export function BulkSalesCreateModal({
             // so an undefined here can't reach the server on a money stage).
             locationName: line.locationName?.trim() || undefined,
             produceDirect: runMix ? true : undefined,
+            purchaseOnSale: purchaseWanted,
             production: runMix
               ? {
                   date: line.production?.date || doc.date,
@@ -990,29 +1113,36 @@ export function BulkSalesCreateModal({
         // SALE TO A LOCATION (internal transfer): the destination FK only —
         // the SERVER resolves the internal location party (and auto-issues the
         // GRN); the client never picks or mints a hidden party. Normal rows
-        // keep their picked/created party.
+        // keep their picked/created party. NON-PARTY rows ride the typed
+        // bill-to name (partyId stays undefined; server refuses credit).
         ...(isLocationSale
           ? { soldToLocationId: doc.locationId, partyId: undefined }
-          : { partyId: resolvedPartyId }),
+          : isNonPartyRow
+            ? { partyId: undefined, nonPartyName: doc.nonPartyName!.trim() }
+            : { partyId: resolvedPartyId }),
         date: doc.date,
-        ...(doc.vehicleId === '__out__'
+        // NON-RST (2026-12-18): marks the sale; it carries no dispatch trip
+        ...(isNonRst ? { isNonRst: true } : {}),
+        ...(isNonRst
+          ? {}
+          : doc.vehicleId === '__out__'
           ? { vehicleNo: doc.outsourcedNo.trim().toUpperCase() }
           : { vehicleId: doc.vehicleId }),
         // SELECT DRIVER (2026-12-17): the explicit driver choice — one of the
         // vehicle's day/night drivers, or '' for a driver-less trip (never
         // the day fallback). Outsourced rows carry no fleet driver at all.
-        ...((doc.vehicleId === '__out__' || !doc.vehicleId) ? {} : { driverId: doc.driverId || '' }),
+        ...((isNonRst || doc.vehicleId === '__out__' || !doc.vehicleId) ? {} : { driverId: doc.driverId || '' }),
         // ONE common load weight for the whole document (rides the sale master;
         // the trip slip's load derives from it — no per-line splitting)
-        weightTonnes: Number(doc.weight) || undefined,
-        siteAddress: doc.siteAddress.trim() || undefined,
-        distanceKm: Number(doc.distanceKm) || undefined,
+        weightTonnes: isNonRst ? undefined : Number(doc.weight) || undefined,
+        siteAddress: isNonRst ? undefined : doc.siteAddress.trim() || undefined,
+        distanceKm: isNonRst ? undefined : Number(doc.distanceKm) || undefined,
         // Fleet cost: added to the document ONLY when the include-toggle is
         // on (never for an outsourced vehicle); the RATE + GST are ALWAYS
         // saved with the sale — the toggle gates the amount, not the pricing
-        transportCharges: fleetCostOf(doc),
-        freightRatePerTonne: isOutsourcedDoc(doc) ? 0 : (Number(doc.freightRate) || undefined),
-        freightGstRate: isOutsourcedDoc(doc) ? 0 : (Number(doc.freightGst) >= 0 ? Number(doc.freightGst) : undefined),
+        transportCharges: isNonRst ? 0 : fleetCostOf(doc),
+        freightRatePerTonne: (isNonRst || isOutsourcedDoc(doc)) ? 0 : (Number(doc.freightRate) || undefined),
+        freightGstRate: (isNonRst || isOutsourcedDoc(doc)) ? 0 : (Number(doc.freightGst) >= 0 ? Number(doc.freightGst) : undefined),
         items: itemsList,
         subtotal,
         taxAmount,
@@ -1022,17 +1152,25 @@ export function BulkSalesCreateModal({
           stageNumber: finalNumbers[i],
           date: doc.date,
           // 2026-10-28 client rule: forced dispatch + forced credit at the
-          // money stages; quotation carries no flow
+          // money stages; quotation carries no flow. NON-PARTY rows (2026-12-18)
+          // are the one exception: their money books straight into the chosen
+          // bank account (never credit — the server refuses anything else).
           updateInventory,
           updateCash: moneyStage,
-          settlementType: moneyStage ? 'credit' : undefined,
+          settlementType: moneyStage ? (isNonPartyRow ? 'account' : 'credit') : undefined,
+          settlementAccountId: moneyStage && isNonPartyRow ? doc.paymentValue : undefined,
+          paymentMode: moneyStage && isNonPartyRow
+            ? (activeAccounts.find((a) => a.id === doc.paymentValue)?.type === 'cash' ? 'cash' : 'bank_transfer')
+            : undefined,
         },
       });
       // AUTO PAYMENT-IN: money-stage documents only — one voucher into THIS
       // document's chosen account for its grand total (the credit receivable
       // is booked by the sale, this books the receipt against it). Location
-      // transfers never settle: always on credit (user rule).
-      const docPay = doc.partyKind !== 'location' && doc.paymentValue !== 'credit' ? activeAccounts.find((a) => a.id === doc.paymentValue) : null;
+      // transfers never settle: always on credit (user rule). NON-PARTY rows
+      // skip it — the SERVER posts their party-less receipt voucher from the
+      // stage flow (there is no party for the client-side voucher to carry).
+      const docPay = doc.partyKind !== 'location' && doc.partyKind !== 'nonparty' && doc.paymentValue !== 'credit' ? activeAccounts.find((a) => a.id === doc.paymentValue) : null;
       if (moneyStage && docPay && onAutoPaymentIn) {
         onAutoPaymentIn({
           partyId: resolvedPartyId,
@@ -1064,7 +1202,7 @@ export function BulkSalesCreateModal({
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
       <div
-        className="bg-[var(--color-surface)] rounded-3xl w-full max-w-6xl max-h-[92vh] overflow-hidden flex flex-col shadow-2xl border border-[var(--color-outline-variant)] animate-in fade-in zoom-in-95 duration-150"
+        className="bg-[var(--color-surface)] rounded-3xl w-full max-w-7xl max-h-[92vh] overflow-hidden flex flex-col shadow-2xl border border-[var(--color-outline-variant)] animate-in fade-in zoom-in-95 duration-150"
         onPaste={handleGridPaste}
       >
         {/* Header */}
@@ -1074,7 +1212,7 @@ export function BulkSalesCreateModal({
               <Layers className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-[var(--color-on-surface)]">Bulk Create Sales Documents</h3>
+              <h3 className="text-sm font-bold text-[var(--color-on-surface)]">{isNonRst ? 'Bulk Create Non-RST Sales' : 'Bulk Create RST Sales'}</h3>
               
             </div>
           </div>
@@ -1107,6 +1245,7 @@ export function BulkSalesCreateModal({
               default. ON: every row records a plain cancelled RST (type fixed
               Sales Order; only RST number + date captured; no party/items/
               vehicle/ledger/stock; the entry is frozen forever). */}
+          {!isNonRst && (
           <div className={`rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${cancelledRstMode ? 'border-[var(--color-error)]/40 bg-[var(--color-error-container)]/30' : 'border-[var(--color-outline-variant)] bg-[var(--color-surface-container-lowest)]'}`}>
             <div className="flex items-center gap-2.5">
               <span className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-black uppercase tracking-wider ${cancelledRstMode ? 'bg-[var(--color-error)] text-[var(--color-on-error)]' : 'bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)]'}`}>
@@ -1128,6 +1267,7 @@ export function BulkSalesCreateModal({
               <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-[var(--color-surface-container-lowest)] shadow transition-transform ${cancelledRstMode ? 'translate-x-6' : ''}`} />
             </button>
           </div>
+          )}
 
           {/* CREATE CANCELLED RST (2026-12-17) — the simplified grid: one row
               per RST, only Type (fixed to Sales Order) / REF-RST / Date. */}
@@ -1228,35 +1368,42 @@ export function BulkSalesCreateModal({
           {!cancelledRstMode && (
           <div className="border border-[var(--color-outline-variant)] rounded-2xl bg-[var(--color-surface-container)] overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left min-w-[4400px]">
+              <table className={`w-full text-left ${isNonRst ? 'min-w-[2300px]' : 'min-w-[3512px]'}`}>
                 <thead>
                   <tr className="bg-[var(--color-surface-container-high)] text-[var(--color-on-surface-variant)] font-bold text-[11px] uppercase border-b border-[var(--color-outline-variant)]">
                     <th className="py-2.5 px-2 w-12 text-center">#</th>
-                    <th className="py-2.5 px-2 w-56">Type</th>
-                    <th className="py-2.5 px-3 min-w-[224px]">REF/RST</th>
-                    <th className="py-2.5 px-3 w-56">Date</th>
-                    <th className="py-2.5 px-3 min-w-[300px]">Party</th>
-                    <th className="py-2.5 px-3 min-w-[320px]">Item / Product</th>
+                    <th className="py-2.5 px-2 w-32">Type</th>
+                    <th className="py-2.5 px-3 w-24 min-w-[96px]">{isNonRst ? 'SO No.' : 'REF/RST'}</th>
+                    <th className="py-2.5 px-3 w-40">Date</th>
+                    <th className="py-2.5 px-3 min-w-[230px]">Party</th>
+                    <th className="py-2.5 px-3 min-w-[260px]">Item / Product</th>
                     <th className="py-2.5 px-2 w-20 text-center">Produce</th>
+                    <th className="py-2.5 px-2 w-20 text-center">Purchase</th>
                     <th className="py-2.5 px-2 w-16"></th>
                     <th className="py-2.5 px-3 min-w-[200px]">Location</th>
-                    <th className="py-2.5 px-3 w-40">Qty</th>
-                    <th className="py-2.5 px-3 w-44">Rate ({settings.currency?.symbol || '₹'})</th>
-                    <th className="py-2.5 px-3 w-36">GST</th>
+                    <th className="py-2.5 px-3 w-24">Qty</th>
+                    <th className="py-2.5 px-3 w-32">Rate ({settings.currency?.symbol || '₹'})</th>
+                    <th className="py-2.5 px-3 w-24">GST</th>
                     <th className="py-2.5 px-3 w-40 text-right">Line Amount</th>
-                    <th className="py-2.5 px-3 w-44 text-right">Doc Total</th>
-                    {/* Update Stock + Payment Settlement columns REMOVED
-                        (2026-10-28): stock deducts and the flow books credit
-                        automatically at the money stages — nothing to choose */}
+                    {/* The FIRST Doc Total column REMOVED (user request
+                        2026-12-18) — redundant: the tail Doc Total (after the
+                        transport gate) and the per-line Amount already read */}
+                    {/* NON-RST (2026-12-18): no dispatch trip — the vehicle,
+                        driver, weight, distance, fleet cost, site and transport
+                        columns are RST-only */}
+                    {!isNonRst && (<>
                     <th className="py-2.5 px-3 min-w-[240px]">Vehicle *</th>
                     <th className="py-2.5 px-3 min-w-[220px]">Driver</th>
                     <th className="py-2.5 px-3 w-36">Weight (MT)</th>
                     <th className="py-2.5 px-3 w-36">Distance (km)</th>
-                    <th className="py-2.5 px-3 min-w-[300px]">Site / Drop Address</th>
-                    <th className="py-2.5 px-3 min-w-[260px]">Fleet Cost (₹/T-km)</th>
-                    <th className="py-2.5 px-2 w-28 text-center">Include Transport Cost</th>
-                    <th className="py-2.5 px-3 w-44 text-right">Doc Total</th>
-                    <th className="py-2.5 px-3 min-w-[230px]">Payment</th>
+                    <th className="py-2.5 px-3 min-w-[190px]">Fleet Cost (₹/T-km)</th>
+                    {/* SITE rides AFTER the fleet cost (user request 2026-12-18):
+                        the trip columns read together */}
+                    <th className="py-2.5 px-3 min-w-[240px]">Site / Drop Address</th>
+                    <th className="py-2.5 px-2 w-24 text-center">Add Transport Cost</th>
+                    </>)}
+                    <th className="py-2.5 px-3 w-32 text-right">Doc Total</th>
+                    <th className="py-2.5 px-3 min-w-[180px]">Payment</th>
                     <th className="py-2.5 px-2 w-12"></th>
                   </tr>
                 </thead>
@@ -1302,6 +1449,12 @@ export function BulkSalesCreateModal({
                                 </div>
                               </td>
                               <td rowSpan={docRowSpan} className="py-2 px-2 align-top">
+                                {isNonRst ? (
+                                  /* NON-RST (2026-12-18): Sales Order ONLY — fixed chip */
+                                  <span className="inline-flex px-2 py-1.5 rounded-lg bg-[var(--color-success-container)] text-[var(--color-on-success-container)] text-xs font-bold">
+                                    Sales Order
+                                  </span>
+                                ) : (
                                 <select
                                   value={doc.stage}
                                   onChange={(e) => setDocStage(doc, e.target.value as SalesStage)}
@@ -1319,6 +1472,7 @@ export function BulkSalesCreateModal({
                                     </option>
                                   ))}
                                 </select>
+                                )}
                               </td>
                               <td rowSpan={docRowSpan} className="py-2 px-3 align-top">
                                 {/* REF/RST is PREFILLED but EDITABLE (2026-11-16):
@@ -1358,6 +1512,8 @@ export function BulkSalesCreateModal({
                                           patchDoc(doc.id, { locationId: locationFromToken(v), partyId: '', partyRaw: undefined });
                                         } else if (v === '__create_new__') {
                                           patchDoc(doc.id, { partyKind: 'party', locationId: '', partyId: '', partyRaw: '' });
+                                        } else if (v === '__nonparty__') {
+                                          patchDoc(doc.id, { partyKind: 'nonparty', locationId: '', partyId: '', partyRaw: undefined, nonPartyName: '' });
                                         } else {
                                           patchDoc(doc.id, { partyKind: 'party', locationId: '', partyId: v, partyRaw: undefined });
                                         }
@@ -1368,6 +1524,9 @@ export function BulkSalesCreateModal({
                                         return loc ? loc.name : '';
                                       })()}
                                       options={[
+                                        // THE SPECIALS LEAD (user rule, 2026-12-18)
+                                        { value: '__nonparty__', label: '➕ Non-Party Name…', sub: 'type an entity not in the parties (no ledger; bank account required)' },
+                                        ...(onQuickCreateParty ? [{ value: '__create_new__', label: '➕ Create New Party…' }] : []),
                                         ...locations.map((loc) => ({
                                           value: locationToken(loc.id),
                                           label: loc.name,
@@ -1378,11 +1537,41 @@ export function BulkSalesCreateModal({
                                           label: p.name,
                                           sub: 'Switch to a party sale',
                                         })),
-                                        ...(onQuickCreateParty ? [{ value: '__create_new__', label: '➕ Create New Party…' }] : []),
                                       ]}
                                     />
                                     <p className="mt-1 text-[9px] font-bold text-[var(--color-primary)] leading-tight">
                                       Internal transfer — stock moves from each line's location here · booked on credit · GRN auto-issued
+                                    </p>
+                                  </div>
+                                ) : doc.partyKind === 'nonparty' ? (
+                                  /* NON-PARTY (2026-12-18): the recipient is a
+                                     TYPED entity that is not a party in the
+                                     database — a bill-to name for invoicing
+                                     only (no party row, no ledger). The doc's
+                                     money settles into a chosen bank account:
+                                     credit is never legal here. */
+                                  <div>
+                                    <div className="relative">
+                                      <input
+                                        type="text"
+                                        value={doc.nonPartyName || ''}
+                                        onChange={(e) => patchDoc(doc.id, { nonPartyName: e.target.value })}
+                                        onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }}
+                                        placeholder="Non-party entity name…"
+                                        title="A bill-to name with no ledger — this sale cannot be booked on credit; a bank account is compulsory"
+                                        className="w-full pr-6 px-2 py-1.5 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-lg text-[13px] font-medium text-[var(--color-on-surface)] placeholder:text-[var(--color-outline)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => patchDoc(doc.id, { partyKind: 'party', nonPartyName: undefined })}
+                                        title="Back to the party list"
+                                        className="absolute right-0.5 top-1/2 -translate-y-1/2 p-1 text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)] hover:bg-[var(--color-surface-container-high)] rounded-full transition-colors"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                    <p className="mt-1 text-[9px] font-bold text-[var(--color-warning)] leading-tight">
+                                      Non-party sale — booked against a bank account (credit not allowed)
                                     </p>
                                   </div>
                                 ) : isNewPartyName ? (
@@ -1433,10 +1622,15 @@ export function BulkSalesCreateModal({
                                           if (doc.stage === 'quotation') setDocStage(doc, 'sales_order');
                                           return;
                                         }
-                                        // NEW-PARTY MODE — switch the row to the
-                                        // inline legal-name input (raw '' = blank)
                                         if (v === '__create_new__') {
+                                          // NEW-PARTY MODE — switch the row to
+                                          // the inline legal-name input (raw ''
+                                          // = blank)
                                           patchDoc(doc.id, { partyId: '', partyRaw: '' });
+                                          return;
+                                        }
+                                        if (v === '__nonparty__') {
+                                          patchDoc(doc.id, { partyKind: 'nonparty', locationId: '', partyId: '', partyRaw: undefined, nonPartyName: '' });
                                           return;
                                         }
                                         patchDoc(doc.id, { partyId: v, partyRaw: undefined });
@@ -1460,6 +1654,11 @@ export function BulkSalesCreateModal({
                                         return p ? p.name : '';
                                       })()}
                                       options={[
+                                        // THE SPECIALS LEAD (user rule, 2026-12-18):
+                                        // the non-party + create-new actions sit at
+                                        // the TOP of the recipient list
+                                        { value: '__nonparty__', label: '➕ Non-Party Name…', sub: 'type an entity not in the parties (no ledger; bank account required)' },
+                                        ...(onQuickCreateParty ? [{ value: '__create_new__', label: '➕ Create New Party…' }] : []),
                                         ...parties.map((p) => ({
                                           value: p.id,
                                           label: p.name,
@@ -1472,7 +1671,6 @@ export function BulkSalesCreateModal({
                                           label: loc.name,
                                           sub: `${loc.type || 'stock'} · sale to location (transfer)`,
                                         })),
-                                        ...(onQuickCreateParty ? [{ value: '__create_new__', label: '➕ Create New Party…' }] : []),
                                       ]}
                                     />
                                   </div>
@@ -1483,6 +1681,33 @@ export function BulkSalesCreateModal({
 
                           {/* Item line cells */}
                           <td className="py-1.5 px-3">
+                            {line.nonInventoryName !== undefined ? (
+                              <div className="relative">
+                                <input
+                                  type="text"
+                                  value={line.nonInventoryName || ''}
+                                  onChange={(e) => patchLine(doc.id, line.id, { nonInventoryName: e.target.value })}
+                                  onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }}
+                                  placeholder="Non-inventory item name…"
+                                  autoFocus={!line.nonInventoryName}
+                                  title="A typed item NOT in the inventory — the sale records it for invoicing only (no stock, no ledger)"
+                                  className="w-full pr-6 px-2 py-1.5 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-lg text-[13px] font-medium text-[var(--color-on-surface)] placeholder:text-[var(--color-outline)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+                                />
+                                <button
+                                  type="button"
+                                  // NON-INVENTORY back-out (2026-12-18): the reset
+                                  // MUST clear the flag explicitly — a spread over
+                                  // the empty line would keep nonInventoryName
+                                  // defined and the row would stay in the typed
+                                  // mode forever.
+                                  onClick={() => patchLine(doc.id, line.id, { ...emptyItemLine(), id: line.id, nonInventoryName: undefined })}
+                                  title="Back to the catalog item list"
+                                  className="absolute right-0.5 top-1/2 -translate-y-1/2 p-1 text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)] hover:bg-[var(--color-surface-container-high)] rounded-full transition-colors"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
                             <div className={itemUnmatched ? 'rounded-lg ring-1 ring-[var(--color-error)]/60' : ''}>
                               <SearchableSelect
                                 value={line.itemId}
@@ -1492,13 +1717,19 @@ export function BulkSalesCreateModal({
                                   if (itemUnmatched) return `"${line.itemRaw}" — not found`;
                                   return lineProd ? `${lineProd.code} (${lineProd.name})` : '';
                                 })()}
-                                options={productItems.map((p) => ({
-                                  value: p.id,
-                                  label: p.code,
-                                  sub: `(${p.name}) · Qty: ${p.currentStock || 0} ${p.unit}`,
-                                }))}
+                                options={[
+                                  // THE SPECIAL LEADS (user rule, 2026-12-18):
+                                  // the non-inventory action sits at the TOP
+                                  { value: '__nonitem__', label: '➕ Non-Inventory Item…', sub: 'type a name + rate — records the sale without a stock ledger' },
+                                  ...productItems.map((p) => ({
+                                    value: p.id,
+                                    label: p.code,
+                                    sub: `(${p.name}) · Qty: ${p.currentStock || 0} ${p.unit}`,
+                                  })),
+                                ]}
                               />
                             </div>
+                            )}
                           </td>
 
                           {/* PRODUCE & SELL DIRECTLY — the run toggle for this
@@ -1510,8 +1741,10 @@ export function BulkSalesCreateModal({
                             {(() => {
                               // SALE TO A LOCATION: transfers move existing
                               // stock only — produced-on-demand lines are
-                              // party-sale exclusive (the save refuses too)
-                              if (doc.partyKind === 'location' || isBulkAssetLine(line.itemId)) {
+                              // party-sale exclusive (the save refuses too).
+                              // NON-INVENTORY lines record invoicing only —
+                              // nothing is produced for them either.
+                              if (doc.partyKind === 'location' || isBulkAssetLine(line.itemId) || line.nonInventoryName !== undefined) {
                                 return <span className="text-[11px] font-semibold text-[var(--color-on-surface-variant)]">—</span>;
                               }
                               const lineMix = activeMixByItem.get(line.itemId);
@@ -1531,6 +1764,59 @@ export function BulkSalesCreateModal({
                                     className={`relative w-9 h-5 rounded-full transition-colors ${line.produceDirect ? 'bg-[var(--color-primary)]' : 'bg-[var(--color-outline-variant)]'}`}
                                   >
                                     <span className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${line.produceDirect ? 'translate-x-4' : ''}`} />
+                                  </button>
+                                </div>
+                              );
+                            })()}
+                          </td>
+
+                          {/* PURCHASE ON SALE (2026-12-18) — this line's toggle,
+                              mirrored beside Produce: ON mints the item's
+                              configured purchase GRN with the eventual sale
+                              (DEFAULTS ON when the item carries the enabled
+                              toggle + config, user decision); OFF is the
+                              line's explicit opt-out. An unconfigured item,
+                              a produce-direct line and a location-transfer
+                              row all render a plain "—" (no GRN either way). */}
+                          <td className="py-1.5 px-1.5 text-center align-center">
+                            {(() => {
+                              // NO ITEM YET: the toggle shows like Produce's does
+                              // (a click no-ops through the guards below until an
+                              // item is picked).
+                              // SALE TO A LOCATION: transfers book their own
+                              // internal GRNs — a purchase-on-sale GRN never
+                              // rides them (the server refuses either way).
+                              // A NON-INVENTORY line purchases nothing either.
+                              if (line.nonInventoryName !== undefined) {
+                                return <span className="text-[11px] font-semibold text-[var(--color-on-surface-variant)]">—</span>;
+                              }
+                              if (line.itemId &&
+                                  (doc.partyKind === 'location' || isBulkAssetLine(line.itemId))) {
+                                return <span className="text-[11px] font-semibold text-[var(--color-on-surface-variant)]">—</span>;
+                              }
+                              // PICKED ITEM, NOT CONFIGURED: no GRN either way
+                              if (line.itemId && !posConfigured(line.itemId)) {
+                                return <span className="text-[11px] font-semibold text-[var(--color-on-surface-variant)]">—</span>;
+                              }
+                              // A PRODUCE-DIRECT line manufactures its goods —
+                              // nothing is purchased for it, the toggle is inert
+                              if (line.produceDirect) {
+                                return <span className="text-[11px] font-semibold text-[var(--color-on-surface-variant)]" title="Produced by its own run — this line purchases nothing">—</span>;
+                              }
+                              const wanted = line.purchaseOnSale === false ? false : true;
+                              return (
+                                <div className="flex flex-col items-center gap-1">
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={wanted}
+                                    title={wanted
+                                      ? 'Purchase on sale is ON — this sale auto-creates a purchase GRN from the item\'s configured vendor'
+                                      : 'Purchase on sale is OFF — no GRN is created for this line'}
+                                    onClick={() => toggleLinePurchase(doc, line)}
+                                    className={`relative w-9 h-5 rounded-full transition-colors ${wanted ? 'bg-[var(--color-primary)]' : 'bg-[var(--color-outline-variant)]'}`}
+                                  >
+                                    <span className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${wanted ? 'translate-x-4' : ''}`} />
                                   </button>
                                 </div>
                               );
@@ -1569,6 +1855,11 @@ export function BulkSalesCreateModal({
                               post no yard dispatch → plain "—" */}
                           <td className="py-1.5 px-3">
                             {(() => {
+                              // NON-INVENTORY LINE (2026-12-18): no stock moves
+                              // — there is no location to dispatch from.
+                              if (line.nonInventoryName !== undefined) {
+                                return <span className="text-[11px] font-semibold text-[var(--color-on-surface-variant)]">—</span>;
+                              }
                               if (!lineProd || itemUnmatched) {
                                 return <SearchableSelect value="" onChange={() => {}} disabledText="-- Select Item First --" />;
                               }
@@ -1640,43 +1931,47 @@ export function BulkSalesCreateModal({
                             />
                           </td>
                           <td className="py-1.5 px-3">
-                            <SearchableSelect
-                              value={line.gstRate}
-                              onChange={(v) => handleLineChange(doc, line, 'gstRate', v)}
-                              disabledText={!lineProd ? '--' : undefined}
-                              closedDisplay={line.gstRate === '' ? '--' : undefined}
-                              options={[
-                                { value: '', label: '--' },
-                                { value: '0', label: '0%' },
-                                { value: '5', label: '5%' },
-                                { value: '12', label: '12%' },
-                                { value: '18', label: '18%' },
-                                { value: '28', label: '28%' },
-                                ...(line.gstRate !== '' && !['0', '5', '12', '18', '28'].includes(line.gstRate)
-                                  ? [{ value: line.gstRate, label: `${line.gstRate}% (Item Default)` }]
-                                  : []),
-                              ]}
-                            />
+                            {/* GST picker IN A CONTAINER (user request 2026-12-18):
+                                the bordered cell reads as selectable like the
+                                other inputs in the grid */}
+                            <div className="w-full bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-lg px-2 py-0.5">
+                              <SearchableSelect
+                                value={line.gstRate}
+                                onChange={(v) => handleLineChange(doc, line, 'gstRate', v)}
+                                // NON-INVENTORY lines (2026-12-18) pick their OWN
+                                // slab — there is no catalog master to default
+                                // from, so every slab stays selectable.
+                                disabledText={(!lineProd && line.nonInventoryName === undefined) ? '--' : undefined}
+                                closedDisplay={line.gstRate === '' ? (line.nonInventoryName !== undefined ? '0%' : '--') : undefined}
+                                options={[
+                                  { value: '', label: '--' },
+                                  { value: '0', label: '0%' },
+                                  { value: '5', label: '5%' },
+                                  { value: '12', label: '12%' },
+                                  { value: '18', label: '18%' },
+                                  { value: '28', label: '28%' },
+                                  ...(line.gstRate !== '' && !['0', '5', '12', '18', '28'].includes(line.gstRate)
+                                    ? [{ value: line.gstRate, label: `${line.gstRate}% (Item Default)` }]
+                                    : []),
+                                ]}
+                              />
+                            </div>
                           </td>
                           <td className="py-1.5 px-3 text-right text-[13px] font-bold text-[var(--color-on-surface)] whitespace-nowrap">
                             {formatCurrency2(calc.totalAmount)}
                           </td>
 
-                          {/* Document total (this document's lines summed) — kept blue */}
-                          {isGroupStart && (
-                            <td rowSpan={docRowSpan} className="py-2 px-3 align-top text-right">
-                              <span className="block pt-1 text-[13px] font-black text-[var(--color-primary)] whitespace-nowrap">
-                                {formatCurrency2(round2(docCalc.totalAmount + fleetCostOf(doc) + fleetGstOf(doc)))}
-                              </span>
-                              <span className="block text-[9px] text-[var(--color-on-surface-variant)] font-semibold">Doc Total · GST Incl.</span>
-                            </td>
-                          )}
+                          {/* The FIRST Doc Total cell REMOVED (user request
+                              2026-12-18) — the per-line Amount + the tail Doc
+                              Total already cover the read */}
 
                           {isGroupStart && (
                             <>
                               {/* Update Stock + Payment Settlement cells REMOVED
                                   (2026-10-28 — forced at the money stages) */}
 
+                              {/* NON-RST (2026-12-18): no dispatch trip cells */}
+                              {!isNonRst && (<>
                               {/* Dispatch & trip: vehicle (compulsory, same rule
                                   as the Add Sale form — own fleet or OUTSOURCED)
                                   + ONE common doc weight + distance + drop site
@@ -1775,15 +2070,6 @@ export function BulkSalesCreateModal({
                                   className="w-full mt-0.5 px-2 py-1.5 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-lg text-[13px] font-bold text-[var(--color-on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
                                 />
                               </td>
-                              <td rowSpan={docRowSpan} className="py-2 px-3 align-top">
-                                <input
-                                  type="text"
-                                  placeholder="e.g. NH-48 Site, Km 42"
-                                  value={doc.siteAddress}
-                                  onChange={(e) => patchDoc(doc.id, { siteAddress: e.target.value })}
-                                  className="w-full mt-0.5 px-2 py-1.5 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-lg text-[13px] font-medium text-[var(--color-on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
-                                />
-                              </td>
 
                               {/* Fleet cost (per-sale): rate + GST are ALWAYS
                                   captured (saved with the sale even when the
@@ -1833,6 +2119,19 @@ export function BulkSalesCreateModal({
                                 )}
                               </td>
 
+                              {/* SITE / DROP ADDRESS rides AFTER the fleet cost
+                                  column (user request 2026-12-18): the trip
+                                  columns read together */}
+                              <td rowSpan={docRowSpan} className="py-2 px-3 align-top">
+                                <input
+                                  type="text"
+                                  placeholder="e.g. NH-48 Site, Km 42"
+                                  value={doc.siteAddress}
+                                  onChange={(e) => patchDoc(doc.id, { siteAddress: e.target.value })}
+                                  className="w-full mt-0.5 px-2 py-1.5 bg-[var(--color-surface-container)] border border-[var(--color-outline-variant)] rounded-lg text-[13px] font-medium text-[var(--color-on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+                                />
+                              </td>
+
                               {/* INCLUDE TRANSPORT COST — the gate: ON adds the
                                   fleet cost + its GST to the document; OFF adds
                                   nothing. For an OUTSOURCED vehicle the cell is
@@ -1859,6 +2158,7 @@ export function BulkSalesCreateModal({
                                   </button>
                                 )}
                               </td>
+                              </>)}
 
                               {/* Document total repeated right after the Fleet
                                   Cost column so the dispatch columns read
@@ -1885,6 +2185,47 @@ export function BulkSalesCreateModal({
                                     </span>
                                     <p className="mt-1 text-[9px] font-semibold text-[var(--color-on-surface-variant)] leading-tight">
                                       Internal — credit only
+                                    </p>
+                                  </div>
+                                ) : doc.partyKind === 'nonparty' ? (
+                                  /* NON-PARTY (2026-12-18): a bank account is
+                                     COMPULSORY (the money settles into it —
+                                     credit is never legal for a sale without a
+                                     party ledger; the row isn't preselected) */
+                                  <div>
+                                    {doc.stage === 'quotation' ? (
+                                      <SearchableSelect
+                                        value={doc.paymentValue}
+                                        onChange={(v) => patchDoc(doc.id, { paymentValue: v || 'credit' })}
+                                        closedDisplay={doc.paymentValue === 'credit'
+                                          ? 'Book on Credit'
+                                          : (activeAccounts.find((a) => a.id === doc.paymentValue)?.name || '')}
+                                        placeholder="Bank account…"
+                                        options={[
+                                          ...activeAccounts.map((a) => ({
+                                            value: a.id,
+                                            label: a.name,
+                                            sub: a.type === 'bank' ? 'Bank account' : 'Cash account',
+                                          })),
+                                        ]}
+                                      />
+                                    ) : (
+                                      <SearchableSelect
+                                        value={doc.paymentValue}
+                                        onChange={(v) => patchDoc(doc.id, { paymentValue: v || 'credit' })}
+                                        closedDisplay={activeAccounts.find((a) => a.id === doc.paymentValue)?.name || ''}
+                                        placeholder="Select bank account…"
+                                        options={[
+                                          ...activeAccounts.map((a) => ({
+                                            value: a.id,
+                                            label: a.name,
+                                            sub: a.type === 'bank' ? 'Bank account' : 'Cash account',
+                                          })),
+                                        ]}
+                                      />
+                                    )}
+                                    <p className="mt-1 text-[9px] font-semibold text-[var(--color-warning)] leading-tight">
+                                      Non-party — bank account required, no credit
                                     </p>
                                   </div>
                                 ) : (
@@ -1926,13 +2267,14 @@ export function BulkSalesCreateModal({
                         </tr>
 
                         {/* PRODUCE & SELL DIRECTLY: the run config row —
-                            minimum-space ingredient sourcing. It spans ONLY
-                            Item → Qty (incl. the location cell; the doc-level
-                            cells already span the rest) — never stretches
-                            under Rate/GST/Amount */}
+                            minimum-space ingredient sourcing. It spans the
+                            line-level cells Item → Qty (Item / Produce /
+                            Purchase / ✕ / Location / Qty — SIX since the
+                            Purchase toggle joined the grid; the doc-level
+                            cells span the rest) — never under Rate/GST/Amount */}
                         {lineMix && (
                           <tr>
-                            <td colSpan={5} className="px-3 pb-1.5">
+                            <td colSpan={6} className="px-3 pb-1.5">
                               <table className="table-fixed text-left text-[9px] align-middle">
                                 <colgroup>
                                   <col className="w-20" />

@@ -343,6 +343,9 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           -- transfers (§2 — names JOIN at read time, never stored).
           is_internal BOOLEAN DEFAULT FALSE,
           internal_location_id VARCHAR(64) COMMENT 'FK item_locations — the location this internal party represents',
+          -- NON-PARTY HOLDER (2026-12-18): hidden party minted one per non-party
+          -- sale so its partyId FK resolves the typed name everywhere
+          is_non_party BOOLEAN DEFAULT FALSE,
           -- DONE-BY AUDIT (2026-11-21): acting user FKs (Golden Rule §2 —
           -- display names JOIN from users at read time, stored nowhere).
           created_by_id VARCHAR(64),
@@ -381,6 +384,10 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         if (!partyIntNames.includes('is_internal')) {
           await conn.query('ALTER TABLE parties ADD COLUMN is_internal BOOLEAN DEFAULT FALSE AFTER is_active');
           console.log('[MySQL Migration] Added is_internal column to parties table.');
+        }
+        if (!partyIntNames.includes('is_non_party')) {
+          await conn.query("ALTER TABLE parties ADD COLUMN is_non_party BOOLEAN DEFAULT FALSE COMMENT 'hidden holder party of a non-party sale (2026-12-18)' AFTER is_internal");
+          console.log('[MySQL Migration] Added is_non_party column to parties table.');
         }
         if (!partyIntNames.includes('internal_location_id')) {
           await conn.query("ALTER TABLE parties ADD COLUMN internal_location_id VARCHAR(64) NULL COMMENT 'FK item_locations — the location this internal party represents' AFTER is_internal");
@@ -554,6 +561,12 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           tax_rate_gst DECIMAL(5,2) DEFAULT 18.00,
           sale_price DECIMAL(15,2) DEFAULT 0.00,
           purchase_price DECIMAL(15,2) DEFAULT 0.00,
+          -- PURCHASE ON SALE (2026-12-18): the product's fixed vendor setup for
+          -- the auto-minted GRN (§2 — party_id FK only; display JOINed at read)
+          purchase_on_sale_enabled BOOLEAN DEFAULT FALSE,
+          purchase_on_sale_party_id VARCHAR(64) COMMENT 'FK parties — the fixed vendor the auto GRN books',
+          purchase_on_sale_rate DECIMAL(15,2) DEFAULT NULL,
+          purchase_on_sale_gst_rate DECIMAL(5,2) DEFAULT NULL,
           technical_specs TEXT,
           remarks TEXT,
           is_active BOOLEAN DEFAULT TRUE,
@@ -602,6 +615,20 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           if (!colNames.includes('stock_locations')) {
             await conn.query('ALTER TABLE items ADD COLUMN stock_locations JSON NULL AFTER locations');
           }
+        }
+        // PURCHASE ON SALE (2026-12-18): the product's fixed vendor setup —
+        // idempotent columns for deployments that created items earlier.
+        if (!colNames.includes('purchase_on_sale_enabled')) {
+          await conn.query('ALTER TABLE items ADD COLUMN purchase_on_sale_enabled BOOLEAN DEFAULT FALSE AFTER purchase_price');
+        }
+        if (!colNames.includes('purchase_on_sale_party_id')) {
+          await conn.query("ALTER TABLE items ADD COLUMN purchase_on_sale_party_id VARCHAR(64) NULL COMMENT 'FK parties — the fixed vendor the auto GRN books' AFTER purchase_on_sale_enabled");
+        }
+        if (!colNames.includes('purchase_on_sale_rate')) {
+          await conn.query('ALTER TABLE items ADD COLUMN purchase_on_sale_rate DECIMAL(15,2) DEFAULT NULL AFTER purchase_on_sale_party_id');
+        }
+        if (!colNames.includes('purchase_on_sale_gst_rate')) {
+          await conn.query('ALTER TABLE items ADD COLUMN purchase_on_sale_gst_rate DECIMAL(5,2) DEFAULT NULL AFTER purchase_on_sale_rate');
         }
       } catch (itemAlterErr: any) {
         console.warn('[MySQL Migration] Items column alter check notice:', itemAlterErr.message);
@@ -745,7 +772,10 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           type VARCHAR(32) NOT NULL,
           -- FKs only (Golden Rule §2): party/account display names are JOINed
           -- from parties / cash_bank_accounts at read time — stored nowhere.
-          party_id VARCHAR(64) NOT NULL,
+          -- NULL party_id = a NON-PARTY sale's money-in voucher (2026-12-18):
+          -- the receipt credits the Cash/Bank account, no party ledger exists.
+          party_id VARCHAR(64) NULL,
+          non_party_name VARCHAR(255) COMMENT 'typed bill-to name snapshot of a NON-PARTY receipt (§2 — no master to JOIN)',
           account_id VARCHAR(64),
           amount DECIMAL(15,2) NOT NULL,
           payment_mode VARCHAR(32),
@@ -1221,7 +1251,7 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           sale_id VARCHAR(64) COMMENT 'FK sales_orders — set when the slip is auto-derived from a sales order (upsert key)',
           order_id VARCHAR(64) COMMENT 'legacy orders link',
           order_number VARCHAR(64) COMMENT 'linked document number snapshot',
-          driver_id VARCHAR(64) NOT NULL COMMENT 'FK employees — driver display name JOINs from the employees master (never persisted)',
+          driver_id VARCHAR(64) NULL COMMENT 'FK employees — NULL = a driver-less trip (2026-12-17 blank Select Driver) / legacy derive',
           trip_type VARCHAR(16) COMMENT 'outward | inward | internal',
           party_id VARCHAR(64) NULL COMMENT 'FK parties — party display name JOINs from the parties master (never persisted)',
           material_item_id VARCHAR(64) NULL COMMENT 'FK items — resolved when the slip comes from an order',
@@ -2218,7 +2248,8 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         CREATE TABLE IF NOT EXISTS sales_orders (
           id VARCHAR(64) PRIMARY KEY,
           sale_number VARCHAR(64) NOT NULL,
-          party_id VARCHAR(64) NOT NULL,
+          party_id VARCHAR(64) NULL COMMENT 'FK parties — NULL for a NON-PARTY sale (2026-12-18): a typed bill-to name with no ledger',
+          non_party_name VARCHAR(255) COMMENT '2026-12-18 NON-PARTY sale: the typed entity name for invoicing (statutory snapshot; no party ledger)',
           date VARCHAR(32) NOT NULL,
           status VARCHAR(32) DEFAULT 'pending',
           notes TEXT,
@@ -2246,6 +2277,7 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           sold_to_location_id VARCHAR(64) COMMENT 'FK item_locations — the location the goods were transferred TO',
           internal_purchase_id VARCHAR(64) COMMENT 'FK purchase_orders — the auto-generated internal GRN of this transfer',
           is_cancelled_rst BOOLEAN DEFAULT FALSE COMMENT 'cancelled RST registration — plain entry, no ledger/stock (2026-12-17)',
+          is_non_rst BOOLEAN DEFAULT FALSE COMMENT 'NON-RST sale (2026-12-18): SO-numbered, no dispatch trip',
           -- DONE-BY AUDIT (2026-11-21): acting user FKs (§2 — names JOIN at read).
           created_by_id VARCHAR(64),
           updated_by_id VARCHAR(64),
@@ -2262,7 +2294,8 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         CREATE TABLE IF NOT EXISTS sales_order_items (
           id VARCHAR(64) PRIMARY KEY,
           sale_id VARCHAR(64) NOT NULL,
-          item_id VARCHAR(64) NOT NULL,
+          item_id VARCHAR(64) NULL COMMENT 'FK items — NULL for a NON-INVENTORY line (2026-12-18): the typed no-ledger item',
+          non_inventory_name VARCHAR(255) COMMENT '2026-12-18 NON-INVENTORY line: the typed item name for invoicing (statutory snapshot; no stock ledger)',
           unit_id VARCHAR(64) COMMENT 'FK item_units — display JOINed at read',
           quantity DECIMAL(15,3) NOT NULL DEFAULT 0.000,
           rate DECIMAL(15,4) NOT NULL DEFAULT 0.0000,
@@ -2272,6 +2305,7 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           weight_tonnes DECIMAL(12,3) COMMENT 'line load weight (MT) — sums into the trip slip load',
           unit_ids JSON COMMENT 'FKs inventory_units — the register units sold on this line (asset items)',
           produce_direct TINYINT(1) NOT NULL DEFAULT 0 COMMENT 'output manufactured by a sale-bound run — dispatch posts no outward',
+          purchase_on_sale TINYINT(1) NULL COMMENT '2026-12-18 line toggle: 1 = mints the item-GRN, 0 = line opted out, NULL = legacy/undefined (item master decides)',
           INDEX idx_soi_sale (sale_id),
           INDEX idx_soi_item (item_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -2286,6 +2320,18 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         }
         if (!soiUnitNames.includes('produce_direct')) {
           await conn.query('ALTER TABLE sales_order_items ADD COLUMN produce_direct TINYINT(1) NOT NULL DEFAULT 0 AFTER unit_ids');
+        }
+        // NON-INVENTORY LINES (2026-12-18): relax item_id to NULL-able + the
+        // typed name column (the §2 snapshot of a no-ledger sold item).
+        if (!soiUnitNames.includes('non_inventory_name')) {
+          await conn.query('ALTER TABLE sales_order_items MODIFY item_id VARCHAR(64) NULL COMMENT \'FK items — NULL for a NON-INVENTORY line\'');
+          await conn.query("ALTER TABLE sales_order_items ADD COLUMN non_inventory_name VARCHAR(255) NULL COMMENT 'typed no-ledger item name' AFTER item_id");
+        }
+        // PURCHASE ON SALE line toggle (2026-12-18): tri-state — 1 = the line
+        // mints its item-GRN, 0 = the line opted out, NULL = legacy/no choice
+        // (the item master's purchase-on-sale setup then decides).
+        if (!soiUnitNames.includes('purchase_on_sale')) {
+          await conn.query("ALTER TABLE sales_order_items ADD COLUMN purchase_on_sale TINYINT(1) NULL COMMENT '2026-12-18 line toggle: mint / opt-out / legacy' AFTER produce_direct");
         }
       } catch (soiUnitErr: any) {
         console.warn('[MySQL Migration] sales_order_items unit_ids column notice:', soiUnitErr.message);
@@ -2311,6 +2357,48 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
         }
       } catch (soTransferErr: any) {
         console.warn('[MySQL Migration] sales_orders transfer columns notice:', soTransferErr.message);
+      }
+
+      // NON-PARTY SALES + NON-INVENTORY LINES (2026-12-18): the sale's bill-to
+      // becomes a typed name (§2 exception — a name without a master; no party
+      // ledger) and the sale's money books straight into a Cash/Bank account.
+      try {
+        const [soCols2]: any = await conn.query('SHOW COLUMNS FROM sales_orders');
+        const soNames2 = (soCols2 || []).map((c: any) => c.Field);
+        if (!soNames2.includes('is_non_rst')) {
+          await conn.query("ALTER TABLE sales_orders ADD COLUMN is_non_rst BOOLEAN DEFAULT FALSE COMMENT 'NON-RST sale (2026-12-18): SO-numbered, no dispatch trip' AFTER is_cancelled_rst");
+          console.log('[MySQL Migration] Added is_non_rst column to sales_orders table.');
+        }
+        if (!soNames2.includes('non_party_name')) {
+          await conn.query('ALTER TABLE sales_orders MODIFY party_id VARCHAR(64) NULL COMMENT \'FK parties — NULL for a NON-PARTY sale\'');
+          await conn.query("ALTER TABLE sales_orders ADD COLUMN non_party_name VARCHAR(255) NULL COMMENT 'typed bill-to name of a NON-PARTY sale (no ledger)' AFTER party_id");
+        }
+      } catch (soNonPartyErr: any) {
+        console.warn('[MySQL Migration] sales_orders non-party columns notice:', soNonPartyErr.message);
+      }
+      // A NON-PARTY sale's money-in voucher carries no party — relax the FK
+      // and give the typed bill-to name a snapshot column.
+      try {
+        const [txCols]: any = await conn.query('SHOW COLUMNS FROM transactions');
+        const txNames = (txCols || []).map((c: any) => c.Field);
+        await conn.query("ALTER TABLE transactions MODIFY party_id VARCHAR(64) NULL COMMENT 'FK parties — NULL = non-party sale receipt voucher (2026-12-18)'");
+        if (!txNames.includes('non_party_name')) {
+          await conn.query("ALTER TABLE transactions ADD COLUMN non_party_name VARCHAR(255) NULL COMMENT 'typed bill-to snapshot of a NON-PARTY receipt' AFTER party_id");
+          console.log('[MySQL Migration] Added transactions.non_party_name column.');
+        }
+        // Backfill (idempotent): receipts booked before the column existed take
+        // the name from the sale that points at them (settlement_voucher_id).
+        const [npBackfill]: any = await conn.query(
+          `UPDATE transactions t
+             JOIN sales_orders so ON so.settlement_voucher_id = t.id
+              SET t.non_party_name = so.non_party_name
+            WHERE t.non_party_name IS NULL AND so.non_party_name IS NOT NULL AND so.non_party_name <> ''`
+        );
+        if (npBackfill?.affectedRows) {
+          console.log(`[MySQL Migration] Backfilled non_party_name on ${npBackfill.affectedRows} receipt voucher(s).`);
+        }
+      } catch (txNonPartyErr: any) {
+        console.warn('[MySQL Migration] transactions non-party columns notice:', txNonPartyErr.message);
       }
 
       await conn.query(`
@@ -2351,6 +2439,17 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           -- to a location; follows its sale (source_sale_id FK) for its whole life.
           is_internal BOOLEAN DEFAULT FALSE,
           source_sale_id VARCHAR(64) COMMENT 'FK sales_orders — the sale whose transfer this GRN recorded',
+          -- PURCHASE ON SALE (2026-12-18): a sale-line's auto-minted purchase
+          -- GRN (item bought from its configured vendor then sold) — shares the
+          -- source_sale_id FK; NEVER carries a transport mirror (party sale)
+          is_purchase_on_sale BOOLEAN DEFAULT FALSE,
+          -- TRANSPORT MIRROR (2026-12-18): the sale's fleet-cost row carried onto
+          -- the primary internal GRN — numeric snapshots (§2 exception 3)
+          transport_charges DECIMAL(12,2) DEFAULT 0.00,
+          freight_rate_per_tonne DECIMAL(10,2) NULL,
+          freight_gst_rate DECIMAL(5,2) NULL,
+          weight_tonnes DECIMAL(15,3) NULL,
+          distance_km DECIMAL(10,2) NULL,
           created_at VARCHAR(64) NOT NULL,
           updated_at VARCHAR(64),
           INDEX idx_purch_number (purchase_number),
@@ -2409,6 +2508,28 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           await conn.query('CREATE INDEX idx_purch_source_sale ON purchase_orders (source_sale_id)');
         } catch (idxErr: any) {
           if (!/dup|exists|duplicate/i.test(idxErr.message || '')) throw idxErr;
+        }
+        // PURCHASE ON SALE (2026-12-18): shares the source_sale_id FK with the
+        // internal-transfer GRN; distinguished from it by this flag.
+        if (!poNames.includes('is_purchase_on_sale')) {
+          await conn.query('ALTER TABLE purchase_orders ADD COLUMN is_purchase_on_sale BOOLEAN DEFAULT FALSE AFTER source_sale_id');
+          console.log('[MySQL Migration] Added is_purchase_on_sale column to purchase_orders table.');
+        }
+        // TRANSPORT MIRROR (2026-12-18, user decision): the sale's fleet-cost
+        // row carried onto the primary internal GRN — numeric snapshots of the
+        // sale at booking time (§2 exception 3); 0/NULL = no transport mirror.
+        const poTransportCols: Array<[string, string, string]> = [
+          ['transport_charges', 'DECIMAL(12,2) DEFAULT 0.00', 'source_sale_id'],
+          ['freight_rate_per_tonne', 'DECIMAL(10,2) NULL', 'transport_charges'],
+          ['freight_gst_rate', 'DECIMAL(5,2) NULL', 'freight_rate_per_tonne'],
+          ['weight_tonnes', 'DECIMAL(15,3) NULL', 'freight_gst_rate'],
+          ['distance_km', 'DECIMAL(10,2) NULL', 'weight_tonnes'],
+        ];
+        for (const [col, def, after] of poTransportCols) {
+          if (!poNames.includes(col)) {
+            await conn.query(`ALTER TABLE purchase_orders ADD COLUMN ${col} ${def} AFTER ${after}`);
+            console.log(`[MySQL Migration] Added ${col} column to purchase_orders table.`);
+          }
         }
       } catch (poInternalErr: any) {
         console.warn('[MySQL Migration] purchase_orders internal-GRN columns notice:', poInternalErr.message);
@@ -2709,6 +2830,16 @@ export async function runMysqlMigrations(): Promise<{ success: boolean; message:
           if (!mts.includes('trip_type')) {
             await conn.query("ALTER TABLE trip_slips ADD COLUMN trip_type VARCHAR(16) NULL AFTER driver_name");
             console.log('[MySQL Migration] Added trip_slips.trip_type column.');
+          }
+          // DRIVER-LESS TRIPS (2026-12-17, two drivers per vehicle): a slip's
+          // driver may be explicitly none ('') / legacy-derive (undefined) —
+          // the NOT NULL column refused the REPLACE writes outright.
+          {
+            const drCol = (mtsCols || []).find((c: any) => c.Field === 'driver_id');
+            if (drCol && drCol.Null !== 'YES') {
+              await conn.query("ALTER TABLE trip_slips MODIFY COLUMN driver_id VARCHAR(64) NULL COMMENT 'FK employees — NULL = a driver-less trip / legacy derive'");
+              console.log('[MySQL Migration] trip_slips.driver_id relaxed to nullable.');
+            }
           }
           // FK-only vehicle numbers (Golden Rule §2, 2026-10-27): trip_slips /
           // sales_orders no longer carry a copied vehicle_no for OWN-FLEET rows

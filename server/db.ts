@@ -369,8 +369,14 @@ class ServerLocalDatabase {
   }
 
   private ensureOrphanedTransactionsCleaned() {
+    // Drops transactions whose PARTY id no longer resolves (a deleted party's
+    // orphaned vouchers). A NON-PARTY receipt (2026-12-18: a sale booked
+    // against a typed bill-to name) carries party_id NULL BY DESIGN — its
+    // money went straight into the Cash/Bank account, so the row must SURVIVE
+    // this pass (the account ledger reads it; only unknown non-null party
+    // ids are orphans).
     const validPartyIds = new Set((this.data.parties || []).map((p) => p.id));
-    this.data.transactions = (this.data.transactions || []).filter((t) => validPartyIds.has(t.partyId));
+    this.data.transactions = (this.data.transactions || []).filter((t) => !t.partyId || validPartyIds.has(t.partyId));
   }
 
   private ensureDefaultUsersAndHashes() {
@@ -540,7 +546,7 @@ class ServerLocalDatabase {
       counts: {
         // INTERNAL LOCATION PARTIES (2026-12-16) are books-only records — the
         // badges count what the business surfaces actually show
-        parties: (this.data.parties || []).filter((p) => !(p as any).isInternal).length,
+        parties: (this.data.parties || []).filter((p) => !(p as any).isInternal && !(p as any).isNonParty).length,
         transactions: this.data.transactions.length,
         items: this.data.items.length,
         categories: this.data.categories.length,
@@ -733,6 +739,181 @@ class ServerLocalDatabase {
     return `GRN-${year}-${Date.now().toString().slice(-4)}`;
   }
 
+  // ==========================================
+  // PURCHASE ON SALE (2026-12-18, user decisions)
+  // Every sale-order line whose ITEM carries the enabled "purchase on sale"
+  // toggle auto-mints its matching purchase GRN in the same beat — the item
+  // was first PURCHASED (real purchase_inward at the item's fixed configured
+  // rate through adjustItemStock, FIFO lot like any other) and then SOLD.
+  // A PARTY sale's GRN is ITEM-ONLY: no transport mirror (the fleet-cost row
+  // is the internal location-transfer behavior — user decision 2026-12-18).
+  // System-owned like the internal-transfer GRN; the reconcile mirrors the
+  // sale's current line set grouped BY VENDOR.
+  // ==========================================
+
+  /** The purchase-on-sale config a sale line resolves from its item master:
+   *  the fixed vendor FK + rate + slab. undefined = the line posts NO auto
+   *  GRN (service/asset items, the toggle OFF, or no vendor configured).
+   *  A config whose vendor party no longer exists resolves to undefined —
+   *  the display JOINs read empty rather than crashing a bookkeeping write. */
+  private purchaseOnSaleConfigForItem(itemId?: string): { partyId: string; rate: number; gstRate: number } | undefined {
+    const item = this.findItemRaw(itemId);
+    if (!item || item.type !== 'product' || !(item as any).purchaseOnSaleEnabled) return undefined;
+    const partyId = (item as any).purchaseOnSalePartyId;
+    if (!partyId) return undefined;
+    return {
+      partyId,
+      rate: Number((item as any).purchaseOnSaleRate) || 0,
+      gstRate: Number((item as any).purchaseOnSaleGstRate ?? item.taxRateGst ?? 0),
+    };
+  }
+
+  /** Every purchase-on-sale GRN a sale auto-issued (sourceSaleId FK scan —
+   *  distinct from the internal-transfer GRNs by the flag, never set together). */
+  private purchaseOnSaleGrnsForSale(saleId?: string | null): Purchase[] {
+    if (!saleId) return [];
+    return (this.data.purchases || []).filter(
+      (p) => (p as any).isPurchaseOnSale && (p as any).sourceSaleId === saleId && p.status !== 'deleted'
+    );
+  }
+
+  /** The auto-minted purchase GRN for one VENDOR group of a sale's enabled
+   *  lines (the GRN's partyId = the items' configured purchaseOnSalePartyId).
+   *  Lines receive INTO the same storage bucket the dispatch leaves from, at
+   *  the configured fixed rate + slab (statutory snapshot of the transfer
+   *  document), at the goods-receipt stage: real inward + the payable voucher
+   *  books at credit (money we owe the fixed vendor) — no auto settlement.
+   *  NO transport row rides it (party sale — user decision 2026-12-18). */
+  private mintPurchaseOnSaleGrn(sale: Sale, partyId: string, lines: Array<any>, actorId?: string): Purchase {
+    const grnNumber = this.nextInternalGrnNumber();
+    return this.createPurchase(
+      {
+        purchaseNumber: grnNumber,
+        partyId,
+        date: sale.date,
+        notes: `Purchase GRN — auto-issued by sale ${sale.saleNumber} (purchase on sale)`,
+        isPurchaseOnSale: true,
+        sourceSaleId: sale.id,
+        items: (lines || []).map((li) => {
+          const cfg = this.purchaseOnSaleConfigForItem(li.itemId)!;
+          return {
+            itemId: li.itemId,
+            quantity: Number(li.quantity) || 0,
+            rate: cfg.rate,
+            gstRate: cfg.gstRate,
+            locationId: li.locationId, // received INTO the dispatch's own bucket
+            receivedQuantity: Number(li.quantity) || 0, // the GRN receives everything at once
+            itemNotes: li.itemNotes,
+          };
+        }),
+        stage: {
+          stageType: 'goods_receipt',
+          stageNumber: grnNumber,
+          date: sale.date,
+          updateInventory: true,
+          settlementType: 'credit',
+        } as any,
+      },
+      actorId
+    );
+  }
+
+  /** PURCHASE ON SALE — reconcile (create/edit/issuance, idempotent): the auto
+   *  GRNs mirror the sale's CURRENT enabled line set, grouped BY VENDOR. An
+   *  existing GRN whose vendor group emptied is deleted; one whose vendor
+   *  still has lines reconciles (updatePurchase runs its stock compensation +
+   *  payable resize on the item-change path — including a config price/slab
+   *  edit re-booking the vendor's side on the next sale sync); new vendor
+   *  groups mint fresh GRNs, but only while the sale's dispatch stands
+   *  (canMint=false on quotations — nothing yet purchased and sold).
+   *  PER-LINE TOGGLE (2026-12-18, user decision): each line opts in/out like
+   *  the produce toggle — flag false = the line mints NOTHING; flag true or
+   *  undefined (legacy rows + single-form sales that never carried a toggle)
+   *  keeps the item master's configured mint (default ON when configured). */
+  private syncPurchaseOnSaleGrnsWithSale(sale: Sale, canMint: boolean, actorId?: string): void {
+    // The wanted line set, grouped by the item's configured vendor
+    const groupsByParty = new Map<string, Array<{ li: any; cfg: { partyId: string; rate: number; gstRate: number } }>>();
+    for (const li of (sale.items || []) as Array<any>) {
+      if (!li.itemId) continue; // a NON-INVENTORY line purchases nothing
+      if (li.produceDirect) continue; // manufactured by a bound run, not purchased
+      if ((li as any).purchaseOnSale === false) continue; // the line's toggle is OFF — no GRN
+      const cfg = this.purchaseOnSaleConfigForItem(li.itemId);
+      if (!cfg) continue;
+      if (!(this.data.parties || []).some((p) => p.id === cfg.partyId)) continue;
+      const list = groupsByParty.get(cfg.partyId) || [];
+      list.push({ li, cfg });
+      groupsByParty.set(cfg.partyId, list);
+    }
+    const linesForParty = (partyId: string | undefined) =>
+      partyId ? (groupsByParty.get(partyId) || []).map((g) => ({
+        itemId: g.li.itemId,
+        quantity: Number(g.li.quantity) || 0,
+        rate: g.cfg.rate,
+        gstRate: g.cfg.gstRate,
+        locationId: g.li.locationId,
+        receivedQuantity: Number(g.li.quantity) || 0,
+        itemNotes: g.li.itemNotes,
+      })) : [];
+    for (const grn of this.purchaseOnSaleGrnsForSale(sale.id)) {
+      // A cancelled GRN is a historic record of its cancelled sale's beat —
+      // an edit to that sale (still cancelled) must never resurrect or resize it.
+      if (grn.status === 'cancelled') {
+        groupsByParty.delete(grn.partyId!);
+        continue;
+      }
+      const targetLines = linesForParty(grn.partyId || undefined);
+      if (targetLines.length === 0) {
+        // The GRN's vendor group no longer carries any purchase-on-sale line —
+        // it goes away with the sale edit (inward reversal + payable un-book).
+        this.deletePurchase(grn.id, actorId, { purchaseOnSaleSync: true });
+        this.logAudit('DELETE', 'PURCHASE', grn.id, `Purchase GRN ${grn.purchaseNumber} removed on sale edit ${sale.saleNumber} (its items no longer purchase on sale)`);
+        continue;
+      }
+      // Idempotent skip: identical (item, qty, rate, gst, location) lines change
+      // nothing — the reconcile also runs on every money-stage save.
+      const identical =
+        targetLines.length === (grn.items || []).length &&
+        targetLines.every((t, idx) => {
+          const e: any = (grn.items || [])[idx] || {};
+          return e.itemId === t.itemId
+            && Number(e.quantity) === t.quantity
+            && Number(e.rate) === t.rate
+            && Number(e.gstRate ?? 0) === t.gstRate
+            && (e.locationId || undefined) === (t.locationId || undefined);
+        });
+      if (!identical) {
+        this.updatePurchase(grn.id, { items: targetLines } as any, { purchaseOnSaleSync: true }, actorId);
+        // updatePurchase's edit path resizes the vouchers but leaves the stage
+        // rows alone — the GRN's goods-receipt document total is re-derived
+        // HERE from the mirrored (received-based) lines. Item-only received
+        // total (party sale: no transport mirror — user decision 2026-12-18).
+        const refreshed = (this.data.purchases || []).find((p) => p.id === grn.id);
+        const latestStage = refreshed && refreshed.stages?.length
+          ? refreshed.stages[refreshed.stages.length - 1]
+          : undefined;
+        if (refreshed && latestStage && latestStage.stageType === 'goods_receipt') {
+          const totals = this.computeReceivedStageTotals(refreshed.items || [], 0, 0);
+          latestStage.subtotal = totals.subtotal;
+          latestStage.taxAmount = totals.taxAmount;
+          latestStage.totalAmount = totals.totalAmount;
+          refreshed.updatedAt = new Date().toISOString();
+          if (actorId) refreshed.updatedById = actorId;
+          this.save();
+          this.syncPurchaseToMysql(refreshed);
+        }
+        this.logAudit('UPDATE', 'PURCHASE', grn.id, `Purchase GRN ${grn.purchaseNumber} reconciled with edited sale ${sale.saleNumber}`);
+      }
+      groupsByParty.delete(grn.partyId!); // consumed: don't re-mint this vendor
+    }
+    // Vendor groups WITHOUT an existing GRN
+    if (canMint) {
+      for (const [partyId, group] of groupsByParty) {
+        const grn = this.mintPurchaseOnSaleGrn(sale, partyId, group.map((g) => g.li), actorId);
+        this.logAudit('CREATE', 'PURCHASE', grn.id, `Purchase GRN ${grn.purchaseNumber} minted with sale ${sale.saleNumber} (purchase on sale — ${group.length} line${group.length === 1 ? '' : 's'} @ ₹${group[0]?.cfg.rate})`);
+      }
+    }
+  }
+
   // DONE-BY AUDIT (2026-11-21): every mutating entry point takes an optional
   // trailing actorId (the server-stamped session user) and stamps it onto the
   // row — createdById on create, updatedById on edit. The stamping is done
@@ -852,16 +1033,27 @@ class ServerLocalDatabase {
   private hydrateTransactionParty(tx: Transaction): Transaction {
     const party = (this.data.parties || []).find((p) => p.id === tx.partyId);
     const account = tx.accountId ? (this.data.accounts || []).find((a) => a.id === tx.accountId) : undefined;
+    // NON-PARTY receipt (2026-12-18): a party-less voucher shows the typed
+    // bill-to name — its own snapshot, else the sale that booked it.
+    const nonPartyName = !tx.partyId
+      ? ((tx as any).nonPartyName ||
+         (this.data.sales || []).find((s) => s.settlementVoucherId === tx.id)?.nonPartyName)
+      : undefined;
     return {
       ...tx,
       partyName: party?.name || tx.partyName,
       accountName: account?.name || tx.accountName,
+      ...(nonPartyName ? { nonPartyName } : {}),
     };
   }
 
   public getTransactions(filter?: { partyId?: string; type?: string; status?: string }): Transaction[] {
+    // NON-PARTY vouchers (2026-12-18): a non-party sale's receipt carries
+    // party_id NULL (its money books straight into the Cash/Bank account) —
+    // it stays in the stream; only an explicit partyId filter excludes it,
+    // and the party filter drops party-less rows the way it always did.
     const validPartyIds = new Set((this.data.parties || []).map((p) => p.id));
-    let result = (this.data.transactions || []).filter((t) => validPartyIds.has(t.partyId));
+    let result = (this.data.transactions || []).filter((t) => !t.partyId || validPartyIds.has(t.partyId));
     if (filter?.partyId) {
       result = result.filter((t) => t.partyId === filter.partyId);
     }
@@ -1002,6 +1194,8 @@ class ServerLocalDatabase {
     // Fleet diesel fills: the movement's Party / Source is the VEHICLE the
     // fill was issued to — resolved live (entry → vehicleId → plate) so a
     // plate correction propagates, mirroring the MySQL JOIN path.
+    const partyOfMovement = (m: StockMovementRecord) =>
+      (m as any).partyId ? (this.data.parties || []).find((p) => p.id === (m as any).partyId) : undefined;
     const vehicleNoForMovement = (m: StockMovementRecord): string | undefined => {
       if (m.referenceType !== 'vehicle_expense' || !m.referenceId) return undefined;
       const entry = (this.data.vehicleExpenseEntries || []).find((e) => e.id === m.referenceId);
@@ -1036,7 +1230,10 @@ class ServerLocalDatabase {
       movementValue: m.movementValue,
       valuationRateAfter: m.valuationRateAfter,
       referenceNumber: m.referenceNumber,
-      sourcePartyOrBatch: m.sourcePartyOrBatch || vehicleNoForMovement(m) || subLocationNameForMovement(m),
+      // Party name resolved from the FK (the in-memory ledger never stores it).
+      sourcePartyOrBatch: m.sourcePartyOrBatch || partyOfMovement(m)?.name || vehicleNoForMovement(m) || subLocationNameForMovement(m),
+      // NON-PARTY (2026-12-18): the party is a non-party sale's hidden holder
+      sourceIsNonParty: Boolean((partyOfMovement(m) as any)?.isNonParty) || undefined,
       notes: m.notes,
       createdById: m.createdById,
       createdByName: ledgerCreatorName(m),
@@ -1223,6 +1420,33 @@ class ServerLocalDatabase {
       delete (updates as any).type;
     }
     const existing = this.data.items[index];
+    // PURCHASE ON SALE (2026-12-18): the toggle + its fixed vendor config are
+    // validated BEFORE persisting (the client awaits this write so the form
+    // surfaces the refusal). Products only — GRNs book stock; the config
+    // (vendor + price + slab) is complete before the toggle can turn ON.
+    if ((updates as any).purchaseOnSaleEnabled !== undefined) {
+      const effectiveType = updates.type ?? existing.type;
+      if ((updates as any).purchaseOnSaleEnabled && effectiveType !== 'product') {
+        throw new Error(`"Purchase on sale" applies to stock items (products) only — "${existing.name}" is ${effectiveType === 'service' ? 'a service' : 'a serialized (trackable) item'}.`);
+      }
+      if ((updates as any).purchaseOnSaleEnabled === true) {
+        const cfgPartyId = (updates as any).purchaseOnSalePartyId ?? (existing as any).purchaseOnSalePartyId;
+        if (!cfgPartyId || (updates as any).purchaseOnSalePartyId === '') {
+          throw new Error('Configure this item first: pick the vendor its purchase GRN will book against before enabling "purchase on sale".');
+        }
+        if (!(this.data.parties || []).some((p) => p.id === cfgPartyId)) {
+          throw new Error('The configured purchase-on-sale vendor does not exist in the parties directory.');
+        }
+        const cfgRate = (updates as any).purchaseOnSaleRate ?? (existing as any).purchaseOnSaleRate;
+        if (cfgRate === undefined || cfgRate === null || !Number.isFinite(Number(cfgRate)) || Number(cfgRate) < 0) {
+          throw new Error('Configure this item first: enter the fixed purchase rate its GRN books (a number of 0 or more).');
+        }
+        const cfgGst = (updates as any).purchaseOnSaleGstRate ?? (existing as any).purchaseOnSaleGstRate ?? existing.taxRateGst ?? 0;
+        if (cfgGst === undefined || cfgGst === null || !Number.isFinite(Number(cfgGst)) || Number(cfgGst) < 0 || Number(cfgGst) > 100) {
+          throw new Error('Configure this item first: enter the fixed GST slab its GRN books (0–100).');
+        }
+      }
+    }
     // DIESEL PRICING LOCK (2026-11-17): on the diesel item the procured cost
     // is fixed at the global diesel_rate — any purchase/opening price riding
     // an edit is overwritten with the snapshot.
@@ -2651,6 +2875,22 @@ class ServerLocalDatabase {
     return String(max + 1).padStart(4, '0');
   }
 
+  /** NON-RST SALES (2026-12-18): the next free SO-<year>-NNNN, collision
+   *  checked against every sale number AND stage document number. */
+  private nextNonRstNumber(): string {
+    const known = new Set<string>();
+    for (const s of this.data.sales || []) {
+      known.add(s.saleNumber);
+      for (const st of s.stages || []) known.add(st.stageNumber);
+    }
+    const year = new Date().getFullYear();
+    for (let n = 1; n < 100000; n++) {
+      const candidate = `SO-${year}-${String(n).padStart(4, '0')}`;
+      if (!known.has(candidate)) return candidate;
+    }
+    return `SO-${year}-${Date.now().toString().slice(-6)}`;
+  }
+
   /** For the Add-Sale form's prefill (GET /api/sales/next-rst). */
   public peekNextRstNumber(): string {
     return this.nextRstNumber();
@@ -2689,10 +2929,16 @@ class ServerLocalDatabase {
    *  ACTUAL received quantities at the PO's locked rates: every line is worth
    *  received qty × rate + that line's GST slab, so a short line contributes
    *  less/zero and an overage contributes more (user rule). Lines without a
-   *  recorded received quantity fall back to the ordered qty. */
+   *  recorded received quantity fall back to the ordered qty.
+   *  INTERNAL TRANSFER GRNs (2026-12-18) also fold their mirrored transport
+   *  row in: the charges + the sale's own freight GST slab ride INSIDE the
+   *  stage total exactly like the sale document (the payable voucher follows
+   *  the stage total — money follows the document). */
   private computeReceivedStageTotals(
-    lines: Array<{ quantity: number; rate: number; gstRate?: number; receivedQuantity?: number | null }>
-  ): { subtotal: number; taxAmount: number; totalAmount: number; taxRateGst: number } {
+    lines: Array<{ quantity: number; rate: number; gstRate?: number; receivedQuantity?: number | null }>,
+    transportCharges = 0,
+    freightGstRate = 0
+  ): { subtotal: number; taxAmount: number; totalAmount: number; taxRateGst: number; freightGstAmount: number } {
     const receivedLines = (lines || []).map((li) => ({
       ...li,
       quantity:
@@ -2700,7 +2946,23 @@ class ServerLocalDatabase {
           ? Number(li.receivedQuantity)
           : Number(li.quantity) || 0,
     }));
-    return this.computeStageTotals(receivedLines, 0);
+    return this.computeStageTotals(receivedLines, transportCharges, freightGstRate);
+  }
+
+  /** The transport snapshot an internal GRN mirrors from its sale (2026-12-18):
+   *  the sale's fleet-cost inputs, verbatim. undefined when the sale carries
+   *  no transport — a plain mirror row must never render on that GRN. */
+  private internalTransportSnapshotFor(sale: Sale):
+    { transportCharges: number; freightGstRate: number; freightRatePerTonne: number; weightTonnes: number; distanceKm: number } | undefined {
+    const charges = Number(sale.transportCharges) || 0;
+    if (charges <= 0) return undefined;
+    return {
+      transportCharges: charges,
+      freightGstRate: Number((sale as any).freightGstRate) || 0,
+      freightRatePerTonne: Number((sale as any).freightRatePerTonne) || 0,
+      weightTonnes: Number(sale.weightTonnes) || (sale.items || []).reduce((s, li) => s + (Number((li as any).weightTonnes) || 0), 0),
+      distanceKm: Number(sale.distanceKm) || 0,
+    };
   }
 
   private computeSalesStatus(sale: Sale): OrderStatus {
@@ -2818,6 +3080,10 @@ class ServerLocalDatabase {
         voucherNumber,
         partyId: sale.partyId,
         partyType: (party?.type as any) || 'customer',
+        // NON-PARTY receipt (2026-12-18): partyId is NULL — the typed bill-to
+        // name rides the voucher as the §2 snapshot (there is no party master
+        // to JOIN; it prints in Cash & Bank / the party column).
+        ...(((sale as any).nonPartyName && !sale.partyId) ? { nonPartyName: (sale as any).nonPartyName } : {}),
         type: 'payment_in',
         amount: this.roundMoney(stage.totalAmount),
         date: stage.date || sale.date,
@@ -2849,15 +3115,16 @@ class ServerLocalDatabase {
   private applySaleCash(
     sale: Sale,
     stage: SalesOrderStage,
-    settlement: { settle: boolean; type?: 'none' | 'credit' | 'account'; settlementAccountId?: string; paymentMode?: PaymentMode },
+    settlement: { settle: boolean; type?: 'none' | 'credit' | 'account'; settlementAccountId?: string; paymentMode?: PaymentMode; nonParty?: boolean },
     stageType?: SalesStage,
     actorId?: string
   ): void {
     // Legacy fallback: old clients send only updateCash — settle ⇒ account.
     const flowType = settlement.type ?? (settlement.settle ? 'account' as const : undefined);
-    // "Don't touch payment settlement": post nothing, lock nothing. At the
-    // FINAL document stage, however, a payment flow is COMPULSORY — the
-    // invoice cannot be issued without deciding credit vs account.
+    // NON-PARTY SALE (2026-12-18): the sale books against a typed bill-to name
+    // with NO party ledger — the ONLY flow is the party-less receipt voucher
+    // into the chosen Cash/Bank account (never a receivable, never credit).
+    const isNonPartyFlow = Boolean(settlement.nonParty) || !sale.partyId;
     if (flowType === 'none') {
       if (stageType === undefined || stageType === 'sales_invoice') {
         throw new Error('A payment flow (Book on credit or Cash/Bank settlement) must be applied when the Sales Invoice is issued.');
@@ -2872,7 +3139,9 @@ class ServerLocalDatabase {
     // must not leave an orphaned journal voucher behind.
     if (flowType === 'account' && !wasSettled) {
       if (!settlement.settlementAccountId) {
-        throw new Error('A Deposit / Settlement Account is required when settling payment.');
+        throw isNonPartyFlow
+          ? new Error('Non-party sales cannot be booked on credit — you have to select a bank account for this sales order.')
+          : new Error('A Deposit / Settlement Account is required when settling payment.');
       }
       const account = (this.data.accounts || []).find((a) => a.id === settlement.settlementAccountId && a.isActive);
       if (!account) {
@@ -2885,7 +3154,13 @@ class ServerLocalDatabase {
     //    applied (party receivable must move the moment credit is booked);
     //    the later invoice save re-upserts it with the invoice-stage total.
     //    For 'account'/legacy flows it belongs to the invoice document.
-    if (isInvoice || flowType === 'credit') {
+    //    A NON-PARTY flow skips it: there is no party to book a receivable
+    //    against — the receipt voucher below IS the entire booking.
+    // A NON-PARTY sale WITH its hidden holder party (2026-12-18, user decision)
+    // books the invoice journal TOO — invoice + receipt net the holder to 0.
+    // Only a legacy party-less non-party sale still skips it.
+    const nonPartyHolder = isNonPartyFlow && Boolean(sale.partyId);
+    if ((!isNonPartyFlow || nonPartyHolder) && (isInvoice || flowType === 'credit' || nonPartyHolder)) {
       const billId = this.upsertSaleInvoiceVoucher(sale, stage, actorId);
       sale.invoiceVoucherId = billId;
     }
@@ -3123,12 +3398,15 @@ class ServerLocalDatabase {
     return la.every((x, i) => {
       const y = lb[i];
       const sameId = x.itemId === y.itemId;
+      // NON-INVENTORY lines: the typed NAME is the line's identity (itemId is
+      // NULL for every one of them — it can never distinguish two lines).
+      const sameName = (x.nonInventoryName || undefined) === (y.nonInventoryName || undefined);
       const sameQty = Math.abs((Number(x.quantity) || 0) - (Number(y.quantity) || 0)) < epsilon;
       const sameRate = Math.abs((Number(x.rate) || 0) - (Number(y.rate) || 0)) < epsilon;
       const sameRecv =
         (x.receivedQuantity === undefined || x.receivedQuantity === null) === (y.receivedQuantity === undefined || y.receivedQuantity === null) &&
         Math.abs((Number(x.receivedQuantity) || 0) - (Number(y.receivedQuantity) || 0)) < epsilon;
-      return sameId && sameQty && sameRate && sameRecv;
+      return sameId && sameName && sameQty && sameRate && sameRecv;
     });
   }
 
@@ -3148,7 +3426,9 @@ class ServerLocalDatabase {
           : undefined;
         return {
           ...li,
-          itemName: master?.name,
+          // NON-INVENTORY LINE (2026-12-18): the typed name IS the item name —
+          // there is no catalog master to join; the snapshot prints as-is.
+          itemName: master?.name || (li as any).nonInventoryName,
           itemCode: master?.code,
           unit,
           location,
@@ -3278,6 +3558,35 @@ class ServerLocalDatabase {
     return (input || [])
       .map((li) => {
         const master = this.findItemRaw(li.itemId);
+        // NON-INVENTORY LINE (2026-12-18): a typed item NOT in the catalog —
+        // the name rides the line as a §2 document snapshot; no unit, no
+        // location, no stock movement, no produce/purchase machinery. Rate +
+        // GST + quantity are whatever the document carries.
+        const nonInvName = String((li as any).nonInventoryName || '').trim();
+        if (nonInvName) {
+          const quantity = Number(li.quantity) || 0;
+          const rate = Number(li.rate) || 0;
+          return {
+            id: `soi-${saleId}-${Math.random().toString(36).slice(2, 10)}`,
+            saleId,
+            stageId: stageId,
+            itemId: undefined,
+            nonInventoryName: nonInvName,
+            unitId: undefined,
+            unit: undefined,
+            quantity,
+            rate,
+            weightTonnes: Number((li as any).weightTonnes) > 0 ? Number((li as any).weightTonnes) : undefined,
+            amount: quantity * rate,
+            gstRate: Number(li.gstRate) || 0,
+            locationId: undefined,
+            itemNotes: li.itemNotes,
+            produceDirect: false,
+            purchaseOnSale: undefined,
+            createdAt: now,
+          } as unknown as SalesOrderItem;
+        }
+        // TRACKABLE (asset) lines ship REGISTER UNITS: the serial selection IS
         // TRACKABLE (asset) lines ship REGISTER UNITS: the serial selection IS
         // the line — quantity equals the number of chosen units, and at least
         // one unit must ride every asset line (an unscoped asset sale would
@@ -3320,6 +3629,12 @@ class ServerLocalDatabase {
           // PRODUCE-&-SELL-DIRECTLY: the line flag rides the sale (the run
           // configuration itself lives on the production_batches row)
           produceDirect: Boolean(li.produceDirect),
+          // PURCHASE ON SALE line flag (2026-12-18): TRI-STATE — true/false
+          // are the bulk modal's explicit toggle states (false = the line
+          // opted its GRN out); undefined = legacy/no choice (the item
+          // master's own purchase-on-sale setup then decides). A Boolean()
+          // coercion here would erase the distinction, so undefined rides.
+          purchaseOnSale: (li as any).purchaseOnSale === undefined ? undefined : Boolean((li as any).purchaseOnSale),
           // One-shot run config (NOT persisted on the line — the run row is
           // the record; it rides creation/edit payloads to the run factory)
           ...((li as any).production ? { production: (li as any).production } : {}),
@@ -4009,7 +4324,8 @@ class ServerLocalDatabase {
     sale: Sale,
     sourceLocationId: string,
     destinationLocationId: string,
-    actorId?: string
+    actorId?: string,
+    transport?: { transportCharges: number; freightGstRate: number; freightRatePerTonne: number; weightTonnes: number; distanceKm: number }
   ): Purchase {
     const sourceLocation = this.data.locations.find((l) => l.id === sourceLocationId);
     const destinationLocation = this.data.locations.find((l) => l.id === destinationLocationId);
@@ -4023,6 +4339,11 @@ class ServerLocalDatabase {
         notes: `Internal transfer GRN — auto-issued by sale ${sale.saleNumber} (goods supplied from ${sourceLocation?.name || 'location'} to ${destinationLocation?.name || 'location'})`,
         isInternal: true,
         sourceSaleId: sale.id,
+        // TRANSPORT MIRROR (2026-12-18): the sale's fleet-cost row rides the
+        // GRN verbatim when carried (only the PRIMARY GRN per sale — see the
+        // mint loop / reconcile pass); the charges + freight GST slab are
+        // included in the GRN stage total → the payable voucher books with it.
+        ...(transport ? { ...transport } : {}),
         items: (sale.items || [])
           .filter((li) => li.locationId === sourceLocationId)
           .map((li) => ({
@@ -4055,10 +4376,50 @@ class ServerLocalDatabase {
     );
   }
 
+  /** TRANSPORT MIRROR (2026-12-18, user decision): carries the sale's fleet-cost
+   *  row onto the PRIMARY internal GRN (the sale's compat-FK GRN when live,
+   *  else the first) and strips it from every secondary GRN — ONE transport
+   *  row per transfer, counted exactly once across the books. The primary's
+   *  GRN stage total is refolded and its payable voucher resized inside
+   *  updatePurchase's transport-change path, so a sale's transport edit (or a
+   *  fallback after the primary was consumed by an edit) always re-syncs the
+   *  books. Idempotent: GRNs already in step change nothing. */
+  private reconcileInternalTransportWithSale(sale: Sale, actorId?: string): void {
+    const grns = this.internalGrnsForSale(sale.id);
+    if (grns.length === 0) return;
+    const primaryId = (sale.internalPurchaseId && grns.some((g) => g.id === sale.internalPurchaseId))
+      ? sale.internalPurchaseId
+      : grns[0].id;
+    const snapshot = this.internalTransportSnapshotFor(sale);
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    for (const grn of grns) {
+      const target = grn.id === primaryId && snapshot
+        ? { ...snapshot }
+        : { transportCharges: 0, freightGstRate: 0, freightRatePerTonne: 0, weightTonnes: 0, distanceKm: 0 };
+      // No-op skip: already in step → no save / no MySQL REPLACE / no audit
+      // noise (the reconcile runs on every transfer-sale edit).
+      const inStep =
+        r2(Number((grn as any).transportCharges) || 0) === r2(target.transportCharges) &&
+        r2(Number((grn as any).freightGstRate) || 0) === r2(target.freightGstRate) &&
+        r2(Number((grn as any).freightRatePerTonne) || 0) === r2(target.freightRatePerTonne) &&
+        r2(Number((grn as any).weightTonnes) || 0) === r2(target.weightTonnes) &&
+        r2(Number((grn as any).distanceKm) || 0) === r2(target.distanceKm);
+      if (inStep) continue;
+      this.updatePurchase(grn.id, target as any, { internalTransferSync: true, skipMysqlSync: false }, actorId);
+      this.logAudit('UPDATE', 'PURCHASE', grn.id, `Transport mirror on internal GRN ${grn.purchaseNumber} (sale ${sale.saleNumber} transport ₹${target.transportCharges}, freight GST ${target.freightGstRate}%)`);
+    }
+    // Keep the compat FK pointing at the transport carrier (live GRN)
+    if (sale.internalPurchaseId !== primaryId) {
+      sale.internalPurchaseId = primaryId;
+      sale.updatedAt = new Date().toISOString();
+    }
+  }
+
   public createSale(data: any, actorId?: string): Sale {
     const saleId = data.id || `sale-${this.nextLedgerMs()}-${Math.random().toString(36).slice(2, 8)}`;
     const now = new Date().toISOString();
-    const transportCharges = Number(data.transportCharges) || 0;
+    // NON-RST (2026-12-18): no transport row ever rides a non-RST sale
+    const transportCharges = (data as any).isNonRst ? 0 : (Number(data.transportCharges) || 0);
 
     const stageInput: SalesOrderStageInput = data.stage || {
       stageType: 'sales_order',
@@ -4087,6 +4448,25 @@ class ServerLocalDatabase {
     // (purchase + goods_receipt) right after the sale books.
     const soldToLocationId = ((data as any).soldToLocationId && !isCancelledRst) ? String((data as any).soldToLocationId) : undefined;
     let partyId = data.partyId;
+    // ---------- NON-PARTY SALE (2026-12-18, user decisions) ----------
+    // A sale booked against a TYPED entity that is NOT in the parties
+    // directory: a bill-to name for invoicing only — NO party row is created,
+    // NO ledger is kept for it, and the money MUST settle into a Cash/Bank
+    // account at the money stage (never on credit; the receipt voucher posts
+    // party-less: party_id NULL, the account FK carries the debit side).
+    const nonPartyName = String((data as any).nonPartyName || '').trim() || undefined;
+    const isNonPartySale = Boolean(nonPartyName) && !soldToLocationId && !isCancelledRst;
+    if (isNonPartySale) {
+      partyId = undefined;
+      // The no-credit rule is server-enforced — the client UI disables credit
+      // for non-party rows; an API caller cannot sneak a credit party past it.
+      if (firstStageType === 'sales_invoice' || firstStageType === 'sales_order') {
+        const askedType = (stageInput as any).settlementType;
+        if (askedType !== 'account' || !(stageInput as any).settlementAccountId) {
+          throw new Error('Non-party sales cannot be booked on credit — you have to select a bank account for this sales order.');
+        }
+      }
+    }
     if (soldToLocationId) {
       if (firstStageType !== 'sales_order') {
         throw new Error('A sale to a location is an internal stock transfer — it is recorded at the Sales Order stage only (quotations/invoices to a location are not supported).');
@@ -4106,7 +4486,28 @@ class ServerLocalDatabase {
     if (isCancelledRst) {
       partyId = undefined;
     }
+    // ---------- NON-RST SALE (2026-12-18, user decisions) ----------
+    // Sales Order stage ONLY, numbered SO-<year>-NNNN (typed number wins,
+    // collision-checked; blank = server-minted), and NO dispatch trip: the
+    // vehicle / driver / weight / distance / site / transport fields are
+    // stripped. Location transfers and non-party recipients stay allowed.
+    const isNonRst = Boolean((data as any).isNonRst) && !isCancelledRst;
+    if (isNonRst) {
+      firstStageType = 'sales_order';
+      stageInput.stageType = 'sales_order';
+      for (const k of ['vehicleId', 'vehicleNo', 'driverId', 'driverName', 'weightTonnes', 'distanceKm', 'siteAddress', 'freightRatePerTonne', 'freightGstRate']) {
+        delete (data as any)[k];
+      }
+      data.transportCharges = 0;
+    }
     let masterNumber = data.saleNumber || stageInput.stageNumber || '';
+    if (isNonRst) {
+      masterNumber = String(masterNumber || '').trim() || this.nextNonRstNumber();
+      if ((this.data.sales || []).some((s) => s.saleNumber === masterNumber || (s.stages || []).some((st) => st.stageNumber === masterNumber))) {
+        throw new Error(`SO number ${masterNumber} is already in use — choose a different SO number.`);
+      }
+      stageInput.stageNumber = masterNumber;
+    }
     // RST minting: a sales_order master without a number gets the next
     // simple serial (quotation/invoice-first sales keep the client's QUO-/INV-…)
     if (!masterNumber && firstStageType === 'sales_order') {
@@ -4156,6 +4557,35 @@ class ServerLocalDatabase {
       createdAt: now,
     };
 
+    // ---------- NON-PARTY HOLDER (2026-12-18, user decision) ----------
+    // ONE hidden party per non-party sale, named with the typed bill-to name:
+    // the sale's partyId FK then resolves that name on every screen (fleet
+    // trip slips, stock movements, vouchers, documents). Flagged isNonParty —
+    // never listed, never pickable, never counted. Minted AFTER every
+    // validation above, so a refused save leaves no orphan holder behind.
+    // Kept separate from any real party of the same name (user decision).
+    if (isNonPartySale) {
+      const holder = this.createParty(
+        {
+          name: nonPartyName!,
+          type: 'customer',
+          category: 'Non-Party',
+          contactPerson: '',
+          phone: '',
+          address: { street: '', city: '', state: '', stateCode: '', pincode: '' },
+          paymentTermsDays: 0,
+          creditLimit: 0,
+          openingBalance: 0,
+          openingBalanceType: 'to_receive',
+          isActive: true,
+          isNonParty: true,
+        } as any,
+        actorId
+      );
+      partyId = holder.id;
+      this.logAudit('CREATE', 'PARTY', holder.id, `Hidden non-party holder "${nonPartyName}" minted for sale ${masterNumber}`);
+    }
+
     const sale: Sale = {
       id: saleId,
       saleNumber: masterNumber,
@@ -4193,6 +4623,11 @@ class ServerLocalDatabase {
       // SALE TO A LOCATION (internal transfer) — the FK that distinguishes the
       // transfer (undefined on every normal party sale)
       soldToLocationId,
+      // NON-PARTY SALE (2026-12-18): the typed bill-to name — partyId rides
+      // undefined (no ledger); the money settles into a Cash/Bank account.
+      ...(isNonPartySale ? { nonPartyName } : {}),
+      // NON-RST SALE (2026-12-18): SO-numbered, no dispatch trip
+      ...(isNonRst ? { isNonRst: true } : {}),
       // CREATE CANCELLED RST (2026-12-17): the frozen plain-registration marker
       ...(isCancelledRst ? { isCancelledRst: true } : {}),
       inventoryApplied: false,
@@ -4202,6 +4637,16 @@ class ServerLocalDatabase {
       createdAt: now,
       updatedAt: now,
     };
+
+    // ---------- PURCHASE ON SALE (2026-12-18) ----------
+    // Mint the item-configured auto GRNs BEFORE the dispatch applies: the
+    // ledger records the item as purchased first (inward at the configured
+    // fixed rate) then sold (the dispatch's FIFO consumes the lots like any
+    // other). Quotations purchase nothing — they mint nothing. A sale to a
+    // location carries its own internal-GRN machinery — never both.
+    if (!isCancelledRst && !soldToLocationId && (firstStageType === 'sales_order' || firstStageType === 'sales_invoice')) {
+      this.syncPurchaseOnSaleGrnsWithSale(sale, true, actorId);
+    }
 
     // 2026-10-28 (CLIENT RULE, no toggle/no choice): EVERY money-stage first save
     // applies its stock AND books the flow as CREDIT — the sales_order stage and
@@ -4218,13 +4663,19 @@ class ServerLocalDatabase {
         sale.inventoryApplied = true;
       }
       const askedType = (stageInput as any).settlementType;
+      // NON-PARTY SALE (2026-12-18): the money books straight into the chosen
+      // Cash/Bank account — ONE party-less receipt voucher (no receivable: no
+      // party ledger exists). The account was validated above; 'account' is
+      // the only legal flow for a non-party money stage.
       this.applySaleCash(sale, firstStage, {
         settle: false,
-        type: 'credit',
-        settlementAccountId: undefined,
-        paymentMode: undefined,
-      }, firstStage.stageType as SalesStage, actorId);
-      this.logAudit('CREATE', 'SALE_CASH', saleId, `Forced flow on sale ${sale.saleNumber} at ${firstStage.stageType} (inventory forced; credit journal)${askedType && askedType !== 'credit' ? ` — client asked ${askedType}, overridden to credit` : ''}`);
+        type: isNonPartySale ? 'account' : 'credit',
+        settlementAccountId: isNonPartySale ? (stageInput as any).settlementAccountId : undefined,
+        ...(isNonPartySale ? { paymentMode: (stageInput as any).paymentMode, nonParty: true } : { paymentMode: undefined, nonParty: false }),
+      } as any, firstStage.stageType as SalesStage, actorId);
+      this.logAudit('CREATE', 'SALE_CASH', saleId, isNonPartySale
+        ? `Non-party money-in on sale ${sale.saleNumber} at ${firstStage.stageType} (receipt into ${(this.data.accounts || []).find((a) => a.id === (stageInput as any).settlementAccountId)?.name || 'the chosen account'})`
+        : `Forced flow on sale ${sale.saleNumber} at ${firstStage.stageType} (inventory forced; credit journal)${askedType && askedType !== 'credit' ? ` — client asked ${askedType}, overridden to credit` : ''}`);
     } else if (stageInput.updateCash) {
       this.logAudit('DISPATCH', 'SALE_CASH', saleId, `Cash application requested at ${firstStage.stageType} stage — applies at the sales-order stage`);
     }
@@ -4241,10 +4692,21 @@ class ServerLocalDatabase {
         new Set((sale.items || []).map((li) => li.locationId).filter(Boolean) as string[])
       ).filter(Boolean);
       const mintedIds: string[] = [];
+      // TRANSPORT MIRROR (2026-12-18): the FIRST minted GRN is the sale's
+      // primary (internalPurchaseId = mintedIds[0]); when the sale carries
+      // transport, that primary GRN receives the row verbatim (charges + the
+      // freight GST slab, folded into the GRN stage total and its payable
+      // voucher) — secondary GRNs stay item-only.
+      const transportSnapshot = this.internalTransportSnapshotFor(sale);
+      let mintIndex = 0;
       for (const sourceLocationId of sourceLocationIds) {
-        const grn = this.mintInternalTransferGrn(sale, sourceLocationId, soldToLocationId, actorId);
+        const grn = this.mintInternalTransferGrn(
+          sale, sourceLocationId, soldToLocationId, actorId,
+          mintIndex === 0 ? transportSnapshot : undefined
+        );
         mintedIds.push(grn.id);
-        this.logAudit('CREATE', 'SALE', saleId, `Location transfer recorded — GRN ${grn.purchaseNumber} issued for source location (sale ${sale.saleNumber}); goods received at destination`);
+        mintIndex += 1;
+        this.logAudit('CREATE', 'SALE', saleId, `Location transfer recorded — GRN ${grn.purchaseNumber} issued for source location (sale ${sale.saleNumber}); goods received at destination${mintIndex === 1 && transportSnapshot ? ` (transport ₹${transportSnapshot.transportCharges} mirrored)` : ''}`);
       }
       sale.internalPurchaseId = mintedIds[0]; // first GRN (compat FK; cascades scan by sourceSaleId)
       sale.updatedAt = new Date().toISOString();
@@ -4327,7 +4789,14 @@ class ServerLocalDatabase {
         ? refreshed.stages[refreshed.stages.length - 1]
         : undefined;
       if (refreshed && latestStage && latestStage.stageType === 'goods_receipt') {
-        const totals = this.computeReceivedStageTotals(refreshed.items || []);
+        // TRANSPORT MIRROR (2026-12-18): the GRN's mirrored fleet-cost row
+        // (charges + freight GST slab) rides INSIDE the stage total, exactly
+        // like the sale document — the payable books the same figures.
+        const totals = this.computeReceivedStageTotals(
+          refreshed.items || [],
+          Number((refreshed as any).transportCharges) || 0,
+          Number((refreshed as any).freightGstRate) || 0
+        );
         latestStage.subtotal = totals.subtotal;
         latestStage.taxAmount = totals.taxAmount;
         latestStage.totalAmount = totals.totalAmount;
@@ -4346,11 +4815,11 @@ class ServerLocalDatabase {
       const grn = this.mintInternalTransferGrn(sale, sourceLocationId, sale.soldToLocationId!, actorId);
       this.logAudit('CREATE', 'PURCHASE', grn.id, `Internal GRN ${grn.purchaseNumber} minted on sale edit ${sale.saleNumber} (new source location)`);
     }
-    // Keep the compat FK pointing at a live GRN when one exists
-    const live = this.internalGrnsForSale(sale.id);
-    if (sale.internalPurchaseId && !live.some((p) => p.id === sale.internalPurchaseId)) {
-      (sale as any).internalPurchaseId = live[0]?.id;
-    }
+    // TRANSPORT MIRROR (2026-12-18): the primary GRN re-carries the sale's
+    // fleet-cost row (full amount, freight GST slab) and secondaries stay
+    // item-only — including the fallback when the primary's source emptied
+    // above (the row moves to another live GRN). Also re-fixes the compat FK.
+    this.reconcileInternalTransportWithSale(sale, actorId);
   }
 
   public updateSale(
@@ -4384,6 +4853,13 @@ class ServerLocalDatabase {
     }
     const wasCancelled = existing.status === 'cancelled';
 
+    // NON-RST SALE (2026-12-18): no dispatch trip, ever — an edit can never
+    // attach a vehicle, driver, trip plan or transport row to it.
+    if ((existing as any).isNonRst) {
+      for (const k of ['vehicleId', 'vehicleNo', 'driverId', 'driverName', 'weightTonnes', 'distanceKm', 'siteAddress', 'freightRatePerTonne', 'freightGstRate', 'transportCharges']) {
+        delete (updates as any)[k];
+      }
+    }
 
     // Master-level fields (stages stay intact; items branch below scopes rows)
     // PARTY LOCK: the sale is bound to its party at creation — edits and
@@ -4398,6 +4874,22 @@ class ServerLocalDatabase {
     if ((updates as any).soldToLocationId !== undefined &&
         (updates as any).soldToLocationId !== existing.soldToLocationId) {
       this.logAudit('UPDATE', 'SALE', id, `Transfer-destination change attempt ignored on ${existing.saleNumber} — a location sale is bound at creation`);
+    }
+    // NON-PARTY SALE (2026-12-18): the typed bill-to name is the ONLY mutable
+    // recipient field (there is no party lock — no ledger exists behind it).
+    // Party/credit stays impossible: a non-party sale edits stay party-less,
+    // and its money-in voucher resizes with the document total below.
+    if ((updates as any).nonPartyName !== undefined) {
+      const nextNonPartyName = String((updates as any).nonPartyName || '').trim();
+      if (existing.nonPartyName && nextNonPartyName && nextNonPartyName !== existing.nonPartyName) {
+        existing.nonPartyName = nextNonPartyName;
+        // ONE holder per sale (2026-12-18): renaming the sale's typed name
+        // renames its own hidden holder party — every screen follows (§2).
+        const holder = (this.data.parties || []).find((p) => p.id === existing.partyId && (p as any).isNonParty);
+        if (holder) {
+          this.updateParty(holder.id, { name: nextNonPartyName }, actorId);
+        }
+      }
     }
     existing.date = updates.date ?? existing.date;
     // ORDER DATE = STAGE DOCUMENT DATE (user rule): the stage document must
@@ -4433,6 +4925,12 @@ class ServerLocalDatabase {
       : existing.weightTonnes;
     existing.vehicleNo = updates.vehicleNo ?? existing.vehicleNo;
     existing.driverName = updates.driverName ?? existing.driverName;
+    // TRANSPORT MIRROR (2026-12-18): capture the fleet-cost influence BEFORE
+    // the mirrors so a transport-only edit (items untouched) is detectable —
+    // the sale's stage total, its journal voucher AND the internal GRN's
+    // mirrored row all carry the charges + freight GST slab.
+    const previousTransportCharges = Number(existing.transportCharges) || 0;
+    const previousFreightGstRate = Number(existing.freightGstRate) || 0;
     existing.transportCharges = updates.transportCharges !== undefined
       ? Number(updates.transportCharges) || 0
       : existing.transportCharges;
@@ -4443,6 +4941,9 @@ class ServerLocalDatabase {
     existing.freightGstRate = (updates as any).freightGstRate !== undefined
       ? (Number((updates as any).freightGstRate) > 0 ? Number((updates as any).freightGstRate) : undefined)
       : existing.freightGstRate;
+    const transportInfluenceChanged =
+      (Number(existing.transportCharges) || 0) !== previousTransportCharges ||
+      (Number(existing.freightGstRate) || 0) !== previousFreightGstRate;
     existing.updatedAt = new Date().toISOString();
 
     // Master items replaced → the edit applies ONLY to the CURRENT (latest)
@@ -4476,7 +4977,7 @@ class ServerLocalDatabase {
       // Voucher compensation on edit (user rule: money follows the document) —
       // the posted sale_invoice journal (party receivable leg) AND the payment
       // receipt (Cash/Bank leg, when settled) both resize to the edited total.
-      if (!identical) {
+      if (!identical || transportInfluenceChanged) {
         const refreshed = this.computeStageTotals(existing.items, Number(existing.transportCharges) || 0, existing.freightGstRate || 0);
         this.resizeVoucherAmounts(existing, refreshed.totalAmount, `Sale ${existing.saleNumber} edit`, 'SALE_CASH');
       }
@@ -4486,6 +4987,22 @@ class ServerLocalDatabase {
       if (existing.soldToLocationId && this.internalGrnsForSale(existing.id).length > 0) {
         this.syncInternalPurchasesWithSale(existing, actorId);
       }
+    } else if (transportInfluenceChanged && latestStage) {
+      // TRANSPORT-ONLY EDIT (items untouched) — the same money-follows-the-
+      // document rule on the transport row: re-fold the current stage's
+      // document totals with the new charges + freight GST slab, then resize
+      // the posted vouchers to it (previously a stale-resize gap).
+      const refreshed = this.computeStageTotals((existing.items as any) || [], Number(existing.transportCharges) || 0, existing.freightGstRate || 0);
+      latestStage.subtotal = refreshed.subtotal;
+      latestStage.taxAmount = refreshed.taxAmount;
+      latestStage.totalAmount = refreshed.totalAmount;
+      this.resizeVoucherAmounts(existing, refreshed.totalAmount, `Sale ${existing.saleNumber} transport edit`, 'SALE_CASH');
+    }
+    // TRANSPORT-ONLY EDIT on a transfer sale: the GRN mirror runs with the
+    // items path above; on a transport-only change the mirrored row + the
+    // source party's payable must still follow the sale (idempotent).
+    if (transportInfluenceChanged && existing.soldToLocationId) {
+      this.reconcileInternalTransportWithSale(existing, actorId);
     }
 
     // One-shot inventory application rides on the master EDIT: the edit form
@@ -4514,6 +5031,11 @@ class ServerLocalDatabase {
     const editSettleType = (updates as any).settlementType as 'none' | 'credit' | 'account' | undefined;
     if (editSettleType && editSettleType !== 'none' && !existing.cashApplied && latestStage &&
         latestStage.stageType === 'sales_order') {
+      // NON-PARTY SALE (2026-12-18): a flow chosen on an edit is account-only
+      // (credit is never legal for a sale without a party ledger).
+      if (existing.nonPartyName && (editSettleType !== 'account' || !(updates as any).settlementAccountId)) {
+        throw new Error('Non-party sales cannot be booked on credit — you have to select a bank account for this sales order.');
+      }
       // The flow applies at the CURRENT stage's totals and number — the
       // invoice stage cannot occur here (locked above).
       const settleStage: SalesOrderStage = {
@@ -4527,7 +5049,8 @@ class ServerLocalDatabase {
         type: editSettleType,
         settlementAccountId: (updates as any).settlementAccountId,
         paymentMode: (updates as any).paymentMode,
-      }, latestStage.stageType as SalesStage, actorId);
+        nonParty: Boolean(existing.nonPartyName),
+      } as any, latestStage.stageType as SalesStage, actorId);
       this.logAudit('CREATE', 'SALE_CASH', id, `Payment flow on sale ${existing.saleNumber} via edit at ${latestStage.stageType} (type=${editSettleType})`);
     }
 
@@ -4540,6 +5063,24 @@ class ServerLocalDatabase {
     // their raw-material consumption reversed (runs exist only on live sales).
     if (updates.status === 'cancelled' && !wasCancelled) {
       this.removeSaleDirectRuns(existing, 'Cancellation of sale', actorId);
+    }
+    // ---------- PURCHASE ON SALE (2026-12-18) ----------
+    // The auto GRNs mirror the edited line set / config while the dispatch
+    // stands; a CANCELLING sale skips the reconcile and cascades below. A
+    // location sale carries its own internal-GRN machinery — never both.
+    if (!cancellingNow && !(existing as any).isCancelledRst && !existing.soldToLocationId) {
+      this.syncPurchaseOnSaleGrnsWithSale(existing, existing.inventoryApplied, actorId);
+    }
+    // PURCHASE ON SALE — the purchased goods go back WITH their sale: every
+    // auto GRN is cancelled in the same beat (inward reversal — the lots
+    // return; the payable voucher un-books), in step with the dispatch.
+    if (updates.status === 'cancelled' && !wasCancelled && !existing.soldToLocationId) {
+      for (const posGrn of this.purchaseOnSaleGrnsForSale(existing.id)) {
+        if (posGrn.status !== 'cancelled') {
+          this.updatePurchase(posGrn.id, { status: 'cancelled' as any }, { purchaseOnSaleSync: true }, actorId);
+          this.logAudit('UPDATE', 'SALE', id, `Purchase GRN ${posGrn.purchaseNumber} cancelled with sale ${existing.saleNumber} (purchase rolled back)`);
+        }
+      }
     }
     // SALE TO A LOCATION: the transfer goes WITH its sale — every internal
     // GRN (one per source location) is cancelled in the same beat, so the
@@ -4622,6 +5163,16 @@ class ServerLocalDatabase {
       throw new Error(`A sale at ${currentType} stage cannot issue a ${stageInput.stageType} document.`);
     }
 
+    // NON-PARTY SALE (2026-12-18): the money-stage issuance MUST settle into
+    // a bank account — validate BEFORE anything mutates (a reject must not
+    // half-apply the stage). Credit is never legal for a no-ledger sale.
+    if (stageInput.stageType === 'sales_order' && (sale as any).nonPartyName) {
+      const si2 = stageInput as any;
+      if (si2.settlementType !== 'account' || !si2.settlementAccountId) {
+        throw new Error('Non-party sales cannot be booked on credit — you have to select a bank account for this sales order.');
+      }
+    }
+
     const now = new Date().toISOString();
     const stageId = `sos-${id}-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -4699,6 +5250,10 @@ class ServerLocalDatabase {
             // PRODUCE-&-SELL-DIRECTLY: the flag + one-shot run config carry
             // into the promoted stage (produce + sell stays produce + sell)
             produceDirect: (li as any).produceDirect,
+            // PURCHASE ON SALE tri-state + NON-INVENTORY name: the line's
+            // identity carries into the promoted stage verbatim
+            purchaseOnSale: (li as any).purchaseOnSale,
+            ...(((li as any).nonInventoryName !== undefined) ? { nonInventoryName: (li as any).nonInventoryName } : {}),
             ...((li as any).production ? { production: (li as any).production } : {}),
           }));
     const items = this.normalizeSaleItemLines(id, seedInput, stageId);
@@ -4734,16 +5289,34 @@ class ServerLocalDatabase {
         this.syncSaleDirectRuns(sale, true, actorId);
       }
       const askedType = (stageInput as any).settlementType;
+      // NON-PARTY SALE (2026-12-18): the SO issuance books the party-less
+      // receipt into the stage save's chosen account — credit is refused
+      // (validated early above with the other stage guards; both throw the
+      // same no-credit message, this one is the last line of defense).
+      const nonPartyIssuance = Boolean((sale as any).nonPartyName);
       this.applySaleCash(sale, stage, {
         settle: false,
-        type: 'credit',
-        settlementAccountId: undefined,
-        paymentMode: undefined,
-      }, 'sales_order', actorId);
-      this.logAudit('CREATE', 'SALE_CASH', id, `Forced flow on sale ${sale.saleNumber} at ${stage.stageType} ${stage.stageNumber} (inventory forced; credit journal)${askedType && askedType !== 'credit' ? ` — client asked ${askedType}, overridden to credit` : ''}`);
+        type: nonPartyIssuance ? 'account' : 'credit',
+        settlementAccountId: nonPartyIssuance ? (stageInput as any).settlementAccountId : undefined,
+        paymentMode: nonPartyIssuance ? (stageInput as any).paymentMode : undefined,
+        nonParty: nonPartyIssuance,
+      } as any, 'sales_order', actorId);
+      this.logAudit('CREATE', 'SALE_CASH', id, nonPartyIssuance
+        ? `Non-party money-in on sale ${sale.saleNumber} at ${stage.stageType} ${stage.stageNumber} (receipt into the chosen account)`
+        : `Forced flow on sale ${sale.saleNumber} at ${stage.stageType} ${stage.stageNumber} (inventory forced; credit journal)${askedType && askedType !== 'credit' ? ` — client asked ${askedType}, overridden to credit` : ''}`);
     } else if (stageInput.updateCash) {
       this.logAudit('DISPATCH', 'SALE_CASH', id, `Cash application requested at ${stage.stageType} stage — applies at the sales-order stage`);
     }
+
+    // ---------- PURCHASE ON SALE (2026-12-18) ----------
+    // The dispatch only stands from the sales-order issuance on — a quotation
+    // purchased nothing (minted nothing); its auto GRNs come to life HERE.
+    // Idempotent afterwards: already-minted GRNs reconcile (no-op) or mint
+    // nothing new. A location sale carries its own GRN machinery — never both.
+    if (!(sale as any).isCancelledRst && !sale.soldToLocationId && sale.inventoryApplied) {
+      this.syncPurchaseOnSaleGrnsWithSale(sale, true, actorId);
+    }
+
     sale.status = this.computeSalesStatus(sale);
     sale.updatedAt = now;
     // DONE-BY AUDIT (2026-11-21): the stage issuance edited the master row
@@ -4781,6 +5354,13 @@ class ServerLocalDatabase {
     }
     // Bound direct-sale runs go with the sold sale — consumption reversed.
     this.removeSaleDirectRuns(sale, 'Deletion of sale', actorId);
+    // ---------- PURCHASE ON SALE (2026-12-18) ----------
+    // The auto GRNs go WITH their sale — the inward reversals return the
+    // purchased lots, the payable vouchers un-book, the rows are removed.
+    for (const posGrn of this.purchaseOnSaleGrnsForSale(sale.id)) {
+      this.deletePurchase(posGrn.id, actorId, { purchaseOnSaleSync: true });
+      this.logAudit('DELETE', 'SALE', id, `Purchase GRN ${posGrn.purchaseNumber} deleted with sale ${sale.saleNumber}`);
+    }
     // SALE TO A LOCATION: the location's GRNs go with their sale — the inward
     // reversals return the stock that entered the destination buckets, the
     // payable vouchers un-book, and the GRN rows are removed (same-beat as
@@ -5132,10 +5712,14 @@ class ServerLocalDatabase {
     const purchaseId = data.id || `purc-${this.nextLedgerMs()}-${Math.random().toString(36).slice(2, 8)}`;
     const now = new Date().toISOString();
     const items = this.normalizePurchaseItemLines(purchaseId, data.items || []);
+    // INTERNAL TRANSFER GRN transport mirror (2026-12-18): only the internal
+    // mint carries these — a manual purchase never gets a transport row.
+    const transportCharges = (data as any).isInternal ? Number((data as any).transportCharges) || 0 : 0;
+    const transportGstRate = (data as any).isInternal ? Number((data as any).freightGstRate) || 0 : 0;
     // A purchase created straight at goods-receipt bills received quantities.
     const firstStageType = data.stage?.stageType || 'purchase_order';
     const total = firstStageType === 'goods_receipt'
-      ? this.computeReceivedStageTotals(items)
+      ? this.computeReceivedStageTotals(items, transportCharges, transportGstRate)
       : this.computeStageTotals(items, 0);
 
     const stageInput: PurchaseOrderStageInput = data.stage || {
@@ -5170,7 +5754,18 @@ class ServerLocalDatabase {
       // INTERNAL TRANSFER GRN (sale to a location): system-owned rows that
       // mirror their sale (sourceSaleId FK) — refused any manual mutation
       isInternal: Boolean((data as any).isInternal) || undefined,
+      // PURCHASE ON SALE GRN (2026-12-18): system-owned by its sale line's
+      // item config (item-only — no transport, that is the internal path)
+      isPurchaseOnSale: Boolean((data as any).isPurchaseOnSale) || undefined,
       sourceSaleId: (data as any).sourceSaleId || undefined,
+      // TRANSPORT MIRROR (2026-12-18): the sale's fleet-cost row carried onto
+      // the primary GRN — numeric snapshots (§2 exception 3); 0/none stays
+      // undefined so plain purchases and secondary GRNs render no transport row
+      transportCharges: transportCharges > 0 ? transportCharges : undefined,
+      freightGstRate: transportCharges > 0 ? transportGstRate : undefined,
+      freightRatePerTonne: transportCharges > 0 ? (Number((data as any).freightRatePerTonne) || 0) : undefined,
+      weightTonnes: transportCharges > 0 ? (Number((data as any).weightTonnes) || 0) : undefined,
+      distanceKm: transportCharges > 0 ? (Number((data as any).distanceKm) || 0) : undefined,
       inventoryApplied: false,
       cashApplied: false,
       items,
@@ -5229,7 +5824,7 @@ class ServerLocalDatabase {
   public updatePurchase(
     id: string,
     updates: Partial<Purchase> & { items?: PurchaseOrderItemInput[]; updateInventory?: boolean },
-    opts: { skipMysqlSync?: boolean; redateCurrentStage?: boolean; internalTransferSync?: boolean } = {},
+    opts: { skipMysqlSync?: boolean; redateCurrentStage?: boolean; internalTransferSync?: boolean; purchaseOnSaleSync?: boolean } = {},
     actorId?: string
   ): Purchase | null {
     const index = (this.data.purchases || []).findIndex((p) => p.id === id);
@@ -5243,6 +5838,12 @@ class ServerLocalDatabase {
       const sourceSale = (this.data.sales || []).find((s) => s.id === (existing as any).sourceSaleId);
       throw new Error(`GRN ${existing.purchaseNumber} is an internal transfer document (auto-issued by sale ${sourceSale?.saleNumber || '—'}) and cannot be edited here — edit or cancel its sale instead.`);
     }
+    // PURCHASE ON SALE GRN: system-owned by its sale — the Purchases module
+    // never edits it (only the sale's own edit/cancel/delete re-syncs it).
+    if ((existing as any).isPurchaseOnSale && !opts.purchaseOnSaleSync) {
+      const sourceSale = (this.data.sales || []).find((s) => s.id === (existing as any).sourceSaleId);
+      throw new Error(`GRN ${existing.purchaseNumber} is a purchase-on-sale document (auto-issued by sale ${sourceSale?.saleNumber || '—'}) and cannot be edited here — its item's configured vendor setup follows the sale.`);
+    }
     const wasCancelled = existing.status === 'cancelled';
 
     existing.partyId = updates.partyId !== undefined ? (updates.partyId || undefined) : existing.partyId;
@@ -5255,6 +5856,24 @@ class ServerLocalDatabase {
       existing.stages[existing.stages.length - 1].date = updates.date;
     }
     existing.notes = updates.notes ?? existing.notes;
+    // TRANSPORT MIRROR (2026-12-18, internal-transfer path only): the sale's
+    // fleet-cost row rides the GRN verbatim — a MANUAL purchase can never
+    // inject one (fields ignored unless the row is an internal GRN; the only
+    // writer besides the mint is the sale's own transport reconcile pass),
+    // and the money (stage total + payable voucher) refolds below whenever
+    // the mirror's amount/slab changes.
+    const previousTransportCharges = Number((existing as any).transportCharges) || 0;
+    const previousFreightGstRate = Number((existing as any).freightGstRate) || 0;
+    if ((existing as any).isInternal) {
+      if ((updates as any).transportCharges !== undefined) (existing as any).transportCharges = Number((updates as any).transportCharges) || 0;
+      if ((updates as any).freightGstRate !== undefined) (existing as any).freightGstRate = Number((updates as any).freightGstRate) || 0;
+      if ((updates as any).freightRatePerTonne !== undefined) (existing as any).freightRatePerTonne = Number((updates as any).freightRatePerTonne) || 0;
+      if ((updates as any).weightTonnes !== undefined) (existing as any).weightTonnes = Number((updates as any).weightTonnes) || 0;
+      if ((updates as any).distanceKm !== undefined) (existing as any).distanceKm = Number((updates as any).distanceKm) || 0;
+    }
+    const transportInfluenceChanged =
+      (Number((existing as any).transportCharges) || 0) !== previousTransportCharges ||
+      (Number((existing as any).freightGstRate) || 0) !== previousFreightGstRate;
     existing.updatedAt = new Date().toISOString();
 
     if (updates.items !== undefined) {
@@ -5276,13 +5895,34 @@ class ServerLocalDatabase {
       // journal (party payable leg) and the payment_out payout (Cash/Bank leg,
       // when settled at an earlier stage; the bank balance re-adjusts too).
       // A GRN'd purchase sizes to its RECEIVED-based document total.
-      if (!identical) {
+      if (!identical || transportInfluenceChanged) {
         const latest = (existing.stages || []).length > 0 ? existing.stages[existing.stages.length - 1] : undefined;
         const refreshed = latest?.stageType === 'goods_receipt'
-          ? this.computeReceivedStageTotals(existing.items)
-          : this.computeStageTotals(existing.items, 0);
+          ? this.computeReceivedStageTotals(existing.items, Number((existing as any).transportCharges) || 0, Number((existing as any).freightGstRate) || 0)
+          : this.computeStageTotals(existing.items, Number((existing as any).transportCharges) || 0, Number((existing as any).freightGstRate) || 0);
         this.resizeVoucherAmounts(existing, refreshed.totalAmount, `Purchase ${existing.purchaseNumber} edit`, 'PURCHASE_CASH');
       }
+    }
+
+    // TRANSPORT-ONLY EDIT (items untouched — the transport reconcile pass):
+    // refold the GRN stage snapshot with the mirrored fleet-cost row and
+    // resize the posted vouchers to it (money follows the document).
+    const latestStageAfterItems = (existing.stages || []).length > 0 ? existing.stages[existing.stages.length - 1] : undefined;
+    if (updates.items === undefined && transportInfluenceChanged && latestStageAfterItems?.stageType === 'goods_receipt') {
+      const refreshedTransport = this.computeReceivedStageTotals(
+        existing.items || [],
+        Number((existing as any).transportCharges) || 0,
+        Number((existing as any).freightGstRate) || 0
+      );
+      latestStageAfterItems.subtotal = refreshedTransport.subtotal;
+      latestStageAfterItems.taxAmount = refreshedTransport.taxAmount;
+      latestStageAfterItems.totalAmount = refreshedTransport.totalAmount;
+      this.resizeVoucherAmounts(
+        existing,
+        refreshedTransport.totalAmount,
+        `Purchase ${existing.purchaseNumber} transport mirror`,
+        'PURCHASE_CASH'
+      );
     }
 
     // One-shot inventory application rides on the master EDIT (user rule:
@@ -5366,13 +6006,19 @@ class ServerLocalDatabase {
       const sourceSale = (this.data.sales || []).find((s) => s.id === (purchase as any).sourceSaleId);
       throw new Error(`GRN ${purchase.purchaseNumber} is an internal transfer document (auto-issued by sale ${sourceSale?.saleNumber || '—'}) — it issues no further stage documents.`);
     }
+    // PURCHASE ON SALE GRN: system-owned by its sale — no further stage issue.
+    if ((purchase as any).isPurchaseOnSale) {
+      const sourceSale = (this.data.sales || []).find((s) => s.id === (purchase as any).sourceSaleId);
+      throw new Error(`GRN ${purchase.purchaseNumber} is a purchase-on-sale document (auto-issued by sale ${sourceSale?.saleNumber || '—'}) — it issues no further stage documents.`);
+    }
     const now = new Date().toISOString();
     const stageType = stageInput.stageType;
     // The goods-receipt document bills the ACTUAL received quantities at the
     // PO's locked rates (shortage lines contribute less/zero, overage more);
-    // PO/RFQ stage totals stay ordered-qty based (user rule).
+    // PO/RFQ stage totals stay ordered-qty based (user rule). An internal
+    // GRN's mirrored transport row rides inside the received-based total.
     const total = stageType === 'goods_receipt'
-      ? this.computeReceivedStageTotals(purchase.items || [])
+      ? this.computeReceivedStageTotals(purchase.items || [], Number((purchase as any).transportCharges) || 0, Number((purchase as any).freightGstRate) || 0)
       : this.computeStageTotals(purchase.items || [], 0);
 
     const existingStageIdx = (purchase.stages || []).findIndex((s) => s.stageType === stageType);
@@ -5455,13 +6101,19 @@ class ServerLocalDatabase {
     return this.hydratePurchase(purchase);
   }
 
-  public deletePurchase(id: string, actorId?: string, opts: { internalTransferSync?: boolean } = {}): boolean {
+  public deletePurchase(id: string, actorId?: string, opts: { internalTransferSync?: boolean; purchaseOnSaleSync?: boolean } = {}): boolean {
     const index = (this.data.purchases || []).findIndex((p) => p.id === id);
     if (index === -1) return false;
     const purchase = this.data.purchases[index];
     if ((purchase as any).isInternal && !opts.internalTransferSync) {
       const sourceSale = (this.data.sales || []).find((s) => s.id === (purchase as any).sourceSaleId);
       throw new Error(`GRN ${purchase.purchaseNumber} is an internal transfer document (auto-issued by sale ${sourceSale?.saleNumber || '—'}) and cannot be deleted here — delete its sale instead.`);
+    }
+    // PURCHASE ON SALE GRN: system-owned by its sale — the Purchases module
+    // never deletes it (the sale's own cancel/delete cascades it instead).
+    if ((purchase as any).isPurchaseOnSale && !opts.purchaseOnSaleSync) {
+      const sourceSale = (this.data.sales || []).find((s) => s.id === (purchase as any).sourceSaleId);
+      throw new Error(`GRN ${purchase.purchaseNumber} is a purchase-on-sale document (auto-issued by sale ${sourceSale?.saleNumber || '—'}) and cannot be deleted here — cancel or delete its sale instead.`);
     }
     if (purchase.inventoryApplied) {
       this.unapplyPurchaseInventory(purchase, 'Deletion reversal for purchase', actorId);
@@ -7170,15 +7822,19 @@ class ServerLocalDatabase {
 
     // Sync vehicle status; drivers are employees (managed by the Employees
     // module) and only the driver FK is stored on the vehicle — the display
-    // name resolves from the employees master at read time.
+    // name resolves from the employees master at read time. OUTSOURCED slips
+    // carry no fleet FK (an empty vehicle id) — there is no vehicle status to
+    // sync, so the pass is skipped rather than throwing "Vehicle  not found".
     const isBusy = data.status === 'transit' || data.status === 'loading';
-    try {
-      this.updateVehicle(data.vehicleId, {
-        status: isBusy ? 'on_trip' : 'available',
-        currentDriverId: data.driverId,
-      });
-    } catch (e) {
-      console.error('Error syncing vehicle status:', e);
+    if (data.vehicleId) {
+      try {
+        this.updateVehicle(data.vehicleId, {
+          status: isBusy ? 'on_trip' : 'available',
+          currentDriverId: data.driverId,
+        });
+      } catch (e) {
+        console.error('Error syncing vehicle status:', e);
+      }
     }
 
     this.logAudit('CREATE', 'TRIP_SLIP', newSlip.id, `Created trip slip ${newSlip.slipNumber} for ${newSlip.vehicleNo}`);

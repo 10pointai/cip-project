@@ -456,6 +456,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
           <ItemDetailPage
             item={detailItem}
             category={categories.find((c) => c.id === detailItem.categoryId)}
+            parties={parties}
             currencySymbol={currencySymbol}
             onBack={() => setDetailItemId(null)}
             onEdit={handleEdit}

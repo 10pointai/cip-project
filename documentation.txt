@@ -635,6 +635,36 @@ the row into an internal transfer:
     - Sale CANCEL/DELETE: the whole GRN set cascades (stock back to source,
       payables un-booked).
 
+  THE TRANSPORT MIRROR (2026-12-18, user decisions — clarified before build)
+    - When a transfer SALE carries a fleet-cost transport row
+      (transportCharges + its freightGstRate slab), the sale's transport is
+      carried onto the internal GRN VERBATIM — same amount, same GST slab —
+      rendered as its OWN row on the GRN document (not an item line), included
+      in the GRN stage total, and the purchase_bill payable voucher books
+      with it (the voucher rides stage.totalAmount; source party's payable
+      rises with it — the transport contra entry then traces symmetrically on
+      BOTH location ledgers, in step with the receivable on the destination).
+    - ONE transport row per transfer: the PRIMARY GRN only (the sale's
+      internalPurchaseId GRN — the first minted; on sale edit the row follows
+      the primary, falling back to another live GRN when the primary's source
+      empties; secondary GRNs stay item-only, zeroed).
+    - FROZEN mirror surface: the row is system-owned — Purchases never edits
+      an internal GRN (existing guard); a sale's transport edit (even a
+      transport-ONLY edit, items untouched) re-reconciles the row through
+      reconcileInternalTransportWithSale (server/db.ts) and resizes the
+      bill voucher. Sale-side fix rode along in the same change: a
+      transport-only sale edit now ALSO refreshes the sale's stage total and
+      resizes its own invoice voucher (previously only item edits did).
+    - Fields mirrored (numeric snapshots, §2 exception 3): transportCharges,
+      freightGstRate, freightRatePerTonne, weightTonnes, distanceKm — stored
+      on the purchase master (MySQL purchase_orders columns of the same
+      names, CREATE TABLE + idempotent ALTERs; liveSyncPurchase +
+      loadAllFromMysql hydrate them). Rendering: PurchaseStageDocCard GRN
+      card + OrderDocumentPreviewModal GRN preview (sales-side renderers
+      extended to the purchase goods-receipt case).
+    - NO backfill: internal transfers recorded before this change keep their
+      item-only GRNs; the mirror applies from deployment forward.
+
   WHAT THE SALE CARRIES (user decisions)
     - ALWAYS on credit: no settlement account, no auto payment-in (the bulk
       modal's payment column renders disabled for location rows).
@@ -895,3 +925,237 @@ END OF DOCUMENTATION — keep this file updated as modules are completed.
                            payment_out, debit_note, credit_note) — FKs ONLY:
                            party_id + account_id; NO name columns dropped/stored;
                            partyName/accountName resolved via JOINs (see §4)=
+================================================================================
+14. PURCHASE ON SALE (2026-12-18, inventory x sales x purchases)
+================================================================================
+
+A product item may carry a FIXED vendor setup — "Enable Purchase on Sale". From
+then on, every sale-order line of that item auto-mints its matching PURCHASE
+GRN in the same save beat: the item was first PURCHASED (from its configured
+vendor, at its fixed rate + slab) and then SOLD, every time a sale order
+books. User decisions (clarified before build): real purchase inward, payable
+voucher, system-owned like the internal-transfer GRN, config required to
+enable, and NO transport mirror (a party sale's GRN is ITEM-ONLY — the
+fleet-cost transport row is the internal location-transfer behavior only).
+
+  THE ITEM MASTER (item profile, §2)
+    - The toggle sits at the RIGHT END of the Movements/Overview/Documents tab
+      strip (products only): switch "Enable Purchase on Sale" + a Configure
+      button when ON (with a vendor / rate / GST readout beside it).
+    - Config = { partyId FK, purchaseOnSaleRate, purchaseOnSaleGstRate } —
+      the Configure modal (PurchaseOnSaleConfigureModal) holds the fixed
+      vendor / price / GST slab the GRN books. ENABLING ALWAYS OPENS THE
+      MODAL FIRST (config required to enable — user decision): the save
+      applies the toggle WITH the config in ONE awaited write
+      (cloudStore.saveItemPurchaseOnSale — server validation reaches the
+      form; fire-and-forget updateItem would swallow it) and the toggle can
+      never stay ON without a complete config. Disabling writes straight
+      through and keeps the config for a later re-enable. updateItem
+      validates: products only, the vendor must exist in the directory, the
+      rate (>= 0) and slab (0-100) numeric.
+    - The GRN's vendor display resolves from the parties directory at read
+      time (party_id FK only on the items row — §2). OFF by default.
+
+  THE AUTO GRN (server/db.ts, mint + reconcile)
+    - mintPurchaseOnSaleGrn: one GRN per VENDOR group of a sale's enabled
+      lines (the GRN's partyId = the items' configured vendor; a multi-vendor
+      sale mints one GRN per vendor). Server-minted GRN-<year>-NNNN (the
+      shared internal-GRN series, collision-checked). Each line receives INTO
+      the same storage bucket the dispatch leaves from, at the CONFIGURED
+      rate + slab (not the sale's values — statutory snapshot), at the
+      goods-receipt stage: real purchase_inward through adjustItemStock (a
+      FIFO cost lot at the configured rate) + the purchase_bill payable
+      voucher at credit (money we owe the vendor, full stage total incl. GST;
+      no auto settlement). NO transport row ever.
+    - EXCLUSIONS: service/serialized (asset) items (config refused server-side
+      at updateItem), produce-direct lines (manufactured, not purchased) and
+      sales done TO A LOCATION (they carry the internal-GRN machinery — the
+      two never mix on one line or sale). A line whose item's vendor no
+      longer exists posts no GRN (config resolves undefined).
+    - ORDER OF OPERATIONS (createSale): the GRNs mint BEFORE the sale's
+      inventory application, so the ledger records the item as purchased
+      first, then sold — the dispatch's FIFO consumes the fresh lots exactly
+      like any other.
+    - PER-LINE TOGGLE (2026-12-18, user decision): each sale line opts in/out
+      with its own purchase toggle, MIRRORED beside the produce toggle in the
+      Bulk Sales Create modal (per line, default ON when the item carries the
+      enabled + configured purchase-on-sale setup; OFF = the line's explicit
+      opt-out; the produce/location/unconfigured cases render plain "—").
+      TRI-STATE line flag SalesOrderItem.purchaseOnSale: true/false are the
+      explicit toggle states, undefined = legacy / the single sale form (the
+      toggle is bulk-modal only; the form CARRIES the persisted flag through
+      verbatim so an opted-out line never resurrects on an edit) — undefined
+      keeps the item master's configured mint (default ON). An OFF line (and
+      a later edit re-arming it) reconciles: the mint gate reads the flag in
+      syncPurchaseOnSaleGrnsWithSale.
+    - RECONCILE (syncPurchaseOnSaleGrnsWithSale, idempotent, mirrors the
+      internal-grn sync): the GRNs follow their sale — an edit re-mirrors the
+      line set per vendor (updatePurchase's stock compensation + payable
+      resize; unchanged lines change nothing), a vendor group that emptied is
+      deleted (inward reversal + payable un-book), new groups mint (only
+      while the sale's dispatch stands — quotations mint nothing). A CONFIG
+      rate/slab edit re-books the vendor's side on the next sale sync. A
+      cancelled sale's GRNs are historic — never resurrected by an edit.
+    - CANCEL/DELETE cascade: sale cancelled -> every auto GRN cancelled in the
+      same beat (inward reversal returns the purchased lots, payable
+      voucher un-books, mirrors the internal-GRN cascade); sale deleted -> the
+      GRNs are deleted. (The sale's own receivable voucher survives a cancel
+      exactly like any other sale — pre-existing system behavior, out of
+      scope here.)
+
+  SYSTEM-OWNED (mirrors §9): the GRN row carries isPurchaseOnSale +
+  sourceSaleId; the Purchases module refuses to edit / add stages to / delete
+  an auto GRN (guards in updatePurchase / addPurchaseStage / deletePurchase —
+  the row-actions menu shows the locked notice and the row carries an 'Auto'
+  badge). internalGrnsForSale stays isInternal-only — the two flags are never
+  set together.
+
+  MYSQL (CREATE TABLE + idempotent ALTERs in migrations.ts; liveSyncItem /
+  liveSyncPurchase + hydration in azureSync.ts and mapItemRow)
+    - items += purchase_on_sale_enabled BOOLEAN,
+      purchase_on_sale_party_id VARCHAR(64) FK-parties,
+      purchase_on_sale_rate DECIMAL(15,2), purchase_on_sale_gst_rate DECIMAL(5,2)
+    - purchase_orders += is_purchase_on_sale BOOLEAN
+      (source_sale_id is SHARED with the internal-transfer column, distinct
+      by flag; NO backfill — sales recorded before this change stay GRN-less)
+    - sales_order_items += purchase_on_sale TINYINT(1) NULL (tri-state: 1
+      mints / 0 opted out / NULL legacy — the produce_direct column's sibling)
+  API    items PUT /api/items/:id validates the config; the sales endpoints
+         are unchanged (the mint rides createSale / addSaleStage / updateSale /
+         deleteSale — server-side only, no client payload beyond the sale's
+         own line flag).
+  CLIENT 'items' collection carries the fields; awaited
+         cloudStore.saveItemPurchaseOnSale; UI in ItemDetailPage (toggle +
+         Configure + PurchaseOnSaleConfigureModal), ItemsView passes parties;
+         OrdersView 'Auto' badge + locked notice for purchase-on-sale GRNs;
+         BulkSalesCreateModal per-line Purchase toggle (payload sends the
+         explicit true/false; OrdersView's single sale form carries the
+         persisted flag through without rendering a toggle).
+
+================================================================================
+15. NON-PARTY SALES + NON-INVENTORY LINES (2026-12-18, sales x cash & bank)
+================================================================================
+
+The Bulk Sales Create modal gains a third RECIPIENT kind and a third LINE kind.
+User decisions (clarified before build): a NON-PARTY recipient is a TYPED
+entity that is NOT a party row in the database — a bill-to name for invoicing
+only, whose ledger is never maintained; its money is never on credit — a
+Cash/Bank account is COMPULSORY (no preselect). NON-INVENTORY lines are TYPED
+items not in the catalog (name + rate + GST + qty) — document + money only,
+NO stock/ledger effects of any kind; they may mix with catalog lines on BOTH
+party and non-party sales. Typed names stay FREE TEXT (no suggestion memory).
+
+  THE NON-PARTY SALE (recipient)
+    - The recipient picker carries "Non-Party Name…" beside "Create New
+      Party…"; choosing it flips the row into the typed-name mode (the
+      input replaces the picker; the X restores the party list). partyId
+      stays EMPTY — nothing is created in the parties directory.
+    - NO CREDIT, EVER: the payment column renders the accounts-only picker
+      (no Book on Credit entry, nothing preselected) with the warning
+      "Non-party — bank account required, no credit". The save refuses with
+      the exact message "Non-party sales cannot be booked on credit — you
+      have to select a bank account for this sales order." (quotation rows
+      still carry no money flow — the account is entered when the SO issues).
+    - BOOKS: NO receivable voucher (there is no ledger to book against) — ONE
+      party-less payment_in receipt voucher (transaction party_id NULL) for
+      the full stage total (incl. transport + GST) into the chosen account,
+      booked in the SAME beat as every other money-stage application
+      (createSale / addSaleStage SO issuance / updateSale's edit-time flow —
+      the nonparty arg on applySaleCash skips the sale_invoice journal; the
+      account FK carries the debit). The account balance rises by the total;
+      the sale's settlement snapshot (settlement_type 'account' +
+      settled_amount + settlement_voucher FKs) rides as usual, and edits
+      resize the receipt + account through the normal resize pass.
+    - THE CLIENT FILTERS KEEP PARTY-LESS VOUCHERS VISIBLE: serverDb
+      getTransactions + cloudStore.getTransactions drop only rows with an
+      UNKNOWN non-null party id; fetchTransactionsDirect LEFT JOINs parties.
+      Party ledgers are unaffected (their filters are party_id = ?, so a
+      party-less receipt belongs to no ledger by construction).
+
+  THE NON-INVENTORY LINE (item)
+    - The item picker carries "Non-Inventory Item…" as its last entry; the
+      row flips into the typed-name mode (name input + the normal qty / rate
+      / GST columns; the X restores the catalog picker). The line's
+      SalesOrderItem.nonInventoryName is the §2 statutory snapshot; itemId is
+      NULL. Location, Produce and Purchase render "—" (no stock moves).
+    - normalizeSaleItemLines records the line untouched by any master; the
+      dispatch funnel, GRN mirrors, produce runs and unit register all skip
+      it (no itemId), while computeStageTotals includes its values, so the
+      document and its voucher carry it like any other line.
+  MYSQL  sales_orders += non_party_name VARCHAR(255) (party_id relaxed to
+         NULL); sales_order_items += non_inventory_name VARCHAR(255) (item_id
+         relaxed to NULL); transactions party_id relaxed to NULL (the
+         party-less receipt) + transactions.non_party_name (the typed name
+         snapshot on the receipt, shown in the Cash & Bank ledger; backfilled
+         once from sales_orders.settlement_voucher_id) — CREATE TABLE
+         changes + idempotent ALTERs. trip_slips.driver_id relaxed to NULL
+         (driver-less trips) in the same pass.
+  API    POST /api/sales accepts nonPartyName (route's partyId requirement
+         relaxed); the no-credit rule is enforced server-side at every money
+         path with the exact message.
+  CLIENT BulkSalesCreateModal (recipient + item token options, the typed
+         inputs, the compulsory-account payment column, the payload fields);
+         the sale's list row shows the name with a 'Non-Party' chip
+         (OrdersView); OrderDisplay carries nonPartyName; hydrateSale /
+         azureSync fall the line's item NAME back to nonInventoryName so
+         every document card and print preview renders the typed item.
+
+  HIDDEN HOLDER PARTY (2026-12-18, revision — user decisions)
+    Screens that resolve names through the partyId FK (fleet trip slips,
+    stock movements, vouchers) showed blanks for party-less sales. Every NEW
+    non-party sale therefore mints ONE hidden party of its own (one per sale,
+    even for a repeated name; never merged with a real party of the same
+    name): name = the typed bill-to name, category 'Non-Party',
+    parties.is_non_party = TRUE. The sale's partyId points at it, so every
+    JOIN resolves the name. It is minted in createSale AFTER all validation
+    (a refused save leaves no orphan).
+    - HIDDEN EVERYWHERE: App.tsx businessParties drops isNonParty (every
+      directory, picker, dashboard and party screen reads that list);
+      getStats/api/counts exclude it. cloudStore keeps it, so vouchers and
+      sale hydration still resolve the name.
+    - BOOKS: invoice + receipt both book on the holder (applySaleCash posts
+      the sale_invoice journal for a non-party flow that has a holder), so its
+      balance nets to 0; the no-credit / bank-account-compulsory rule stands.
+    - RENAME: editing the sale's typed name renames its own holder.
+    - NO BACKFILL: party-less non-party sales recorded before this revision
+      keep their party-less vouchers (the nonPartyName fallbacks above still
+      serve them).
+    MYSQL parties += is_non_party BOOLEAN (CREATE + idempotent ALTER;
+          liveSyncParty, loadAllFromMysql, financeService.mapPartyRow).
+
+================================================================================
+16. NON-RST SALES (2026-12-18, sales)
+================================================================================
+
+The Sales page splits into three sub-tabs: RST Sales (the existing sales),
+Non-RST Sales, and Invoices. User decisions (clarified before build):
+
+  WHAT A NON-RST SALE IS
+    - A sales order WITHOUT an RST number: numbered SO-<year>-NNNN, its own
+      series (prefilled + editable in the grid's "SO No." column; blank =
+      server-minted; collision-checked against every sale and stage number).
+      RST serials are untouched.
+    - Sales Order stage ONLY (any other stage on the payload is forced to
+      sales_order).
+    - NO DISPATCH TRIP: no vehicle, driver, weight, distance, site/drop
+      address, fleet cost or transport. The server strips those fields on
+      create AND on edit (an edit can never attach them), transport is 0,
+      no trip slip is derived, and the route's vehicle requirement is skipped.
+    - All four recipient/item combinations work exactly as on RST sales:
+      party / non-party (hidden holder party, bank account compulsory) x
+      catalog / non-inventory lines. Location transfers are allowed too
+      (the GRN issues as usual, without transport).
+    - Consolidated invoices include Non-RST sales like RST ones.
+
+  UI
+    - OrdersView: salesPageTab 'orders' (RST) | 'nonrst' | 'invoices'; the
+      list filters on sale.isNonRst. Add RST Sale on the RST tab, Add Non-RST
+      Sale on the Non-RST tab, no add button on Invoices.
+    - BulkSalesCreateModal saleKind='nonrst': "SO No." replaces REF/RST, Type
+      is a fixed Sales Order chip, the seven dispatch columns are hidden, the
+      Cancelled RST toggle is hidden, vehicle/transport validations skipped,
+      payload carries isNonRst: true.
+    - The single-sale edit form hides its dispatch section for Non-RST sales.
+
+  MYSQL  sales_orders += is_non_rst BOOLEAN (CREATE + idempotent ALTER;
+         liveSyncSale + loadAllFromMysql).

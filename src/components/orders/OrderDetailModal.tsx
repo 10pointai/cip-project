@@ -170,9 +170,19 @@ export function OrderDetailModal({
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
           {/* Party (plain — no card) */}
           <div>
-            <p className="text-xs font-black text-[var(--color-on-surface)]">
-              {parties.find((p) => p.id === selectedOrder.partyId)?.name || selectedOrder.partyName || '—'}
-            </p>
+            {!((selectedOrder as any).nonPartyName) && (
+              <p className="text-xs font-black text-[var(--color-on-surface)]">
+                {parties.find((p) => p.id === selectedOrder.partyId)?.name || selectedOrder.partyName || '—'}
+              </p>
+            )}
+            {/* NON-PARTY SALE (2026-12-18): the typed bill-to name IS the
+                recipient — no party exists behind it (no ledger) */}
+            {(selectedOrder as any).nonPartyName && (
+              <>
+                <p className="text-xs font-black text-[var(--color-on-surface)]">{(selectedOrder as any).nonPartyName}</p>
+                <p className="text-[10px] text-[var(--color-on-surface-variant)] font-medium mt-0.5">Non-Party · booked against a bank account (no ledger)</p>
+              </>
+            )}
             {(() => {
               const party = parties.find((p) => p.id === selectedOrder.partyId);
               return party?.tradeName ? (

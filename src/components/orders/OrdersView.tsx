@@ -166,7 +166,8 @@ export function OrdersView({
   const [searchTerm, setSearchTerm] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | OrderType>('all');
   // Sales page sub-tab: the orders list vs the consolidated-invoices list
-  const [salesPageTab, setSalesPageTab] = useState<'orders' | 'invoices'>('orders');
+  // NON-RST SALES (2026-12-18): 'orders' = RST sales, 'nonrst' = Non-RST sales
+  const [salesPageTab, setSalesPageTab] = useState<'orders' | 'nonrst' | 'invoices'>('orders');
   // Modals state
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [isStageMenuOpen, setIsStageMenuOpen] = useState(false);
@@ -238,6 +239,11 @@ export function OrdersView({
      *  server persists it on the production_batches run row, not the line) */
     produceDirect?: boolean;
     production?: DirectRunConfig;
+    /** PURCHASE ON SALE (2026-12-18): carried THROUGH this form (no toggle
+     *  here — the bulk modal owns the choice) so an edited sale's lines keep
+     *  their persisted mint / opt-out states verbatim; new lines leave it
+     *  undefined (the item's configured default applies server-side). */
+    purchaseOnSale?: boolean;
   }>>([
     { itemId: '', quantity: '', rate: '', location: '', gstRate: '' },
   ]);
@@ -430,6 +436,9 @@ export function OrdersView({
   // flow keeps the toggle ENABLED so the user can book the flow right from the
   // edit save (the server applies it at the current stage, one-shot).
   const settleSectionLocked = Boolean(stageIssueCtx?.cashApplied || (editingOrder as any)?.cashApplied);
+  // NON-RST SALE (2026-12-18): edits carry no dispatch trip — no vehicle,
+  // transport or trip-plan section and no vehicle validation
+  const editingNonRst = Boolean((editingOrder as any)?.isNonRst);
   // A payment flow is COMPULSORY at the invoice stage (final document) —
   // the switch locks ON there and Don't-touch is not offered. 'credit'
   // applies the flow at applying stage; user can still pick an account.
@@ -544,6 +553,7 @@ export function OrdersView({
           gstRate: String(i.gstRate ?? prod?.taxRateGst ?? 0),
           unitIds: i.unitIds || [],
           produceDirect: i.produceDirect,
+          purchaseOnSale: i.purchaseOnSale,
           production: i.produceDirect ? defaultRunConfig(i.itemId, formDate) : undefined,
         };
       })
@@ -625,8 +635,13 @@ export function OrdersView({
         o.items.some((item) => (item.itemName || '').toLowerCase().includes(searchTerm.toLowerCase()));
 
       const matchesType = fixedType ? true : (typeFilter === 'all' || o.type === typeFilter);
+      // NON-RST SALES (2026-12-18): the RST tab lists RST sales, the Non-RST
+      // tab lists Non-RST sales (purchases are unaffected)
+      const matchesSaleKind = fixedType !== 'sales'
+        ? true
+        : salesPageTab === 'nonrst' ? Boolean(o.isNonRst) : !o.isNonRst;
 
-      return matchesSearch && matchesType;
+      return matchesSearch && matchesType && matchesSaleKind;
     });
     // Newest registration first — createdAt is the row's master-creation
     // timestamp (legacy rows without it fall to the bottom).
@@ -635,7 +650,7 @@ export function OrdersView({
       const tb = Date.parse(b.createdAt || '') || 0;
       return tb - ta;
     });
-  }, [currentOrders, searchTerm, typeFilter, fixedType]);
+  }, [currentOrders, searchTerm, typeFilter, fixedType, salesPageTab]);
 
   // Next document number suggestion per stage type (client-side hint only;
   // server enforces uniqueness on the issued number).
@@ -920,6 +935,7 @@ export function OrdersView({
           gstRate: String(i.gstRate ?? prod?.taxRateGst ?? 0),
           unitIds: i.unitIds || [],
           produceDirect: i.produceDirect,
+          purchaseOnSale: i.purchaseOnSale,
           production: i.produceDirect
             ? (boundRun
                 ? runConfigFrom(boundRun)
@@ -1164,7 +1180,7 @@ export function OrdersView({
     // an own fleet vehicle (FK) or an OUTSOURCED one (typed plate).
     // Not required: quotation-stage creations (no dispatch section) and
     // stage-issue saves on a sale that ALREADY has its attachment.
-    if (formType === 'sales' && (!stageIssueCtx
+    if (formType === 'sales' && !editingNonRst && (!stageIssueCtx
       ? formStage !== 'quotation'
       : (formStage === 'sales_order' && !stageIssueCtx.vehicleId && !stageIssueCtx.vehicleNo))) {
       if (vehOutsourced) {
@@ -1190,7 +1206,7 @@ export function OrdersView({
     }
 
     // Fleet cost needs its computation basis: load weight, distance and rate
-    if (formType === 'sales' && !stageIssueCtx && includeTransportCost && !vehOutsourced) {
+    if (formType === 'sales' && !editingNonRst && !stageIssueCtx && includeTransportCost && !vehOutsourced) {
       if (!(Number(formWeightTonnes) > 0) || !(Number(formDistanceKm) > 0)) {
         setFormError('Fleet Cost needs the load weight (MT) and trip distance (km) to compute weight × distance × rate.');
         return;
@@ -1247,6 +1263,9 @@ export function OrdersView({
         locationName: assignedLoc,
         receivedQuantity: (formType === 'purchase') ? qty : undefined,
         produceDirect: runMix ? true : undefined,
+        // PURCHASE ON SALE (2026-12-18): carried through verbatim (the bulk
+        // modal owns the toggle) — a produced line posts no purchase either.
+        purchaseOnSale: runMix ? undefined : row.purchaseOnSale,
         production: runMix
           ? {
               date: row.production?.date || formDate,
@@ -1642,7 +1661,16 @@ export function OrdersView({
                   salesPageTab === 'orders' ? 'bg-[var(--color-surface-container-lowest)] text-[var(--color-success)] shadow-xs' : 'text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)]'
                 }`}
               >
-                Sales Orders
+                RST Sales
+              </button>
+              <button
+                type="button"
+                onClick={() => setSalesPageTab('nonrst')}
+                className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all ${
+                  salesPageTab === 'nonrst' ? 'bg-[var(--color-surface-container-lowest)] text-[var(--color-success)] shadow-xs' : 'text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)]'
+                }`}
+              >
+                Non-RST Sales
               </button>
               <button
                 type="button"
@@ -1673,6 +1701,9 @@ export function OrdersView({
               user change: no popover; each bulk row still picks its stage
               Quotation / Sales Order / Direct Invoice). PURCHASE: keeps its
               RFQ / PO / GRN stage popover. */}
+          {/* NON-RST SALES (2026-12-18): RST tab → Add RST Sale, Non-RST tab →
+              Add Non-RST Sale, Invoices tab → no add button */}
+          {!(fixedType === 'sales' && salesPageTab === 'invoices') && (
           <div className="relative" ref={stageMenuRef}>
             <button
               type="button"
@@ -1684,7 +1715,7 @@ export function OrdersView({
               className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-[var(--color-primary)] hover:opacity-90 text-[var(--color-on-primary)] font-bold text-xs rounded-full transition-all shadow-xs active:scale-95"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>{fixedType === 'sales' ? 'Add Sale' : fixedType === 'purchase' ? 'Add Purchase' : 'New Order'}</span>
+              <span>{fixedType === 'sales' ? (salesPageTab === 'nonrst' ? 'Add Non-RST Sale' : 'Add RST Sale') : fixedType === 'purchase' ? 'Add Purchase' : 'New Order'}</span>
             </button>
 
             {isStageMenuOpen && fixedType === 'purchase' && (
@@ -1716,6 +1747,7 @@ export function OrdersView({
               </div>
             )}
           </div>
+          )}
         </div>
       </div>
 
@@ -1898,12 +1930,26 @@ export function OrdersView({
                       <td className="py-3.5 px-3">
                         <div className="flex items-center gap-1.5 max-w-[200px]">
                           <div className="font-bold text-[var(--color-on-surface)] max-w-[180px] truncate">
-                            {order.purchaseStage === 'rfq' && (!order.partyName || order.partyName.includes('Unassigned') || order.partyId === 'unassigned') ? (
+                            {order.type === 'sales' && (order as any).nonPartyName ? (
+                              /* NON-PARTY SALE (2026-12-18): the typed bill-to
+                                 name — not a party in the database (no ledger) */
+                              <span title="Non-party sale — booked against a bank account, no party ledger">{(order as any).nonPartyName}</span>
+                            ) : order.purchaseStage === 'rfq' && (!order.partyName || order.partyName.includes('Unassigned') || order.partyId === 'unassigned') ? (
                               <span className="italic text-[var(--color-on-surface-variant)] font-semibold">Unassigned (RFQ)</span>
                             ) : (
                               parties.find((p) => p.id === order.partyId)?.name || order.partyName || '—'
                             )}
                           </div>
+                          {/* NON-PARTY (2026-12-18): the chip marks a no-ledger
+                              sale booked against a typed bill-to name */}
+                          {order.type === 'sales' && (order as any).nonPartyName && (
+                            <span
+                              className="shrink-0 text-[8px] font-black uppercase tracking-wide px-1.5 py-0.5 rounded-md bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]"
+                              title="Non-party sale — the recipient is not a party in the database; the money settled into a bank account"
+                            >
+                              Non-Party
+                            </span>
+                          )}
                           {/* INTERNAL TRANSFER (2026-12-15): the badge marks the
                               system GRN (purchases) and location-transfer sales */}
                           {(order.isInternal || order.soldToLocationId) && (
@@ -1914,6 +1960,16 @@ export function OrdersView({
                                 : `Internal transfer — goods received at ${order.soldToLocationName || 'the location'}; GRN issued on the source location's party`}
                             >
                               Transfer
+                            </span>
+                          )}
+                          {/* PURCHASE ON SALE GRN (2026-12-18): the auto-minted
+                              purchase beside a sale line of a purchase-on-sale item */}
+                          {order.type === 'purchase' && (order as any).isPurchaseOnSale && (
+                            <span
+                              className="shrink-0 text-[8px] font-black uppercase tracking-wide px-1.5 py-0.5 rounded-md bg-[var(--color-tertiary-container)] text-[var(--color-on-tertiary-container)]"
+                              title={`Purchase GRN — auto-created with sale ${order.sourceSaleNumber || '—'} (the item's configured vendor; follows the sale)`}
+                            >
+                              Auto
                             </span>
                           )}
                         </div>
@@ -2058,7 +2114,9 @@ export function OrdersView({
                         : target.isInvoiced ? 'Sale locked — included in an invoice' : 'Legacy invoiced sale — locked')
                     : (target.isInternal
                         ? `Internal transfer GRN — system-owned by sale ${target.sourceSaleNumber || ''} (edit/cancel the sale instead)`
-                        : 'Purchase locked — goods received')}
+                        : (target as any).isPurchaseOnSale
+                          ? `Purchase GRN — auto-created with sale ${target.sourceSaleNumber || ''} (the item's purchase-on-sale setup; follows the sale)`
+                          : 'Purchase locked — goods received')}
                 </div>
               );
             }
@@ -2671,7 +2729,7 @@ export function OrdersView({
                   (the vehicle attaches when it advances) and in stage-issue
                   mode UNTIL the sales-order issuance on a vehicle-less sale —
                   the first money stage must collect the attachment. */}
-              {formType === 'sales' && (!stageIssueCtx
+              {formType === 'sales' && !editingNonRst && (!stageIssueCtx
                 ? formStage !== 'quotation'
                 : (formStage === 'sales_order' && !stageIssueCtx.vehicleId && !stageIssueCtx.vehicleNo)) && (
                 <div className="bg-[var(--color-surface-container)] p-4 rounded-2xl border border-[var(--color-outline-variant)] space-y-3">
@@ -3214,6 +3272,8 @@ export function OrdersView({
           one row per document with its own type/date/items/settlement and
           a per-stage auto number. One onAddSale call is issued per row. */}
       <BulkSalesCreateModal
+        // NON-RST SALES (2026-12-18): the open tab picks the grid's sale kind
+        saleKind={salesPageTab === 'nonrst' ? 'nonrst' : 'rst'}
         isOpen={isBulkCreateOpen}
         onClose={() => setIsBulkCreateOpen(false)}
         parties={parties}

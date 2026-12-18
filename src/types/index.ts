@@ -54,6 +54,11 @@ export interface Party {
    *  or the party directory; their balance nets to ~zero (receivable vs
    *  payable mirror vouchers). */
   isInternal?: boolean;
+  /** NON-PARTY HOLDER (2026-12-18): a hidden party minted ONE PER non-party
+   *  sale, named with the typed bill-to name — it exists only so the sale's
+   *  partyId FK resolves a name on every screen (fleet, movements, vouchers,
+   *  documents). Never listed anywhere: no directory, no picker, no count. */
+  isNonParty?: boolean;
   /** FK item_locations — the location this internal party represents (null on
    *  normal parties). Golden Rule §2: the location's display name is JOINed
    *  at read time; the party's own name is kept in step on location rename. */
@@ -394,6 +399,9 @@ export interface StockMovementLog {
   locationId?: string; // FK to the item_locations master (resolved server-side)
   locationName?: string; // display resolved with a JOIN at read time
   sourcePartyOrBatch?: string;
+  /** NON-PARTY (2026-12-18): the movement's party is a non-party sale's hidden
+   *  holder — the UI prefixes the name with a Non-Party badge. */
+  sourceIsNonParty?: boolean;
   notes?: string;
   // DONE-BY AUDIT (2026-11-27): the user FK the ledger row was stamped with
   // at write time; the display name is a live view of the users master
@@ -426,6 +434,16 @@ export interface Item {
   taxRateGst: number; // e.g. 0, 5, 12, 18, 28
   salePrice: number; // Default selling rate
   purchasePrice?: number; // Legacy or computed procurement rate
+
+  // PURCHASE ON SALE (2026-12-18): a product may carry a FIXED vendor setup —
+  // every sale order line for it auto-mints a matching purchase GRN (real
+  // inward at the configured rate, payable voucher at credit) in the same
+  // beat, so the item reads as purchased-then-sold. Party is a FK (§2 —
+  // the display resolves from the parties master at read time); OFF by default.
+  purchaseOnSaleEnabled?: boolean;
+  purchaseOnSalePartyId?: string; // FK parties — the GRN's vendor, fixed per item
+  purchaseOnSaleRate?: number; // the fixed purchase rate the GRN books
+  purchaseOnSaleGstRate?: number; // the fixed GST slab the GRN books
   /** SERIALIZED item (type 'asset') only: the per-unit attribute keys this
    *  register tracks (2026-11-16). Values live on each InventoryUnit. */
   attributes?: ItemAttributeKey[];
@@ -719,6 +737,12 @@ export interface OrderItem {
   /** PRODUCE & SELL DIRECTLY: output manufactured by a sale-bound run (see
    *  SalesOrderItem.produceDirect) — never dispatched from yard stock. */
   produceDirect?: boolean;
+  /** PURCHASE ON SALE line flag (2026-12-18): tri-state — true/false are the
+   *  explicit bulk-modal toggle states; undefined = legacy/no config (the
+   *  item's own purchase-on-sale setup decides). */
+  purchaseOnSale?: boolean;
+  /** NON-INVENTORY LINE (2026-12-18): the typed no-ledger item's name. */
+  nonInventoryName?: string;
 }
 
 export type PaymentMode = 'bank_transfer' | 'cheque' | 'cash' | 'upi' | 'neft_rtgs';
@@ -803,6 +827,10 @@ export interface Transaction {
   // Hydrated read-time view fields (never persisted)
   partyName?: string;
   accountName?: string;
+  /** NON-PARTY receipt (2026-12-18): a party-less voucher whose sale was booked
+   *  against a typed bill-to name — the typed name is the §2 snapshot (there
+   *  is no master to JOIN; partyId rides NULL). */
+  nonPartyName?: string;
   type: VoucherType;
   amount: number;
   date: string;
@@ -1452,6 +1480,13 @@ export interface SalesOrderItem {
    *  the sale dispatch posts no outward for it. The linked run carries saleId
    *  + saleItemId. */
   produceDirect?: boolean;
+  /** PURCHASE ON SALE line flag (2026-12-18): the sale's per-line toggle —
+   *  true mints the item-configured purchase GRN with the sale, false opts
+   *  the line out, undefined = legacy/no choice (the item master decides). */
+  purchaseOnSale?: boolean;
+  /** NON-INVENTORY LINE (2026-12-18): the typed no-ledger item name — the
+   *  line's itemId is then NULL and the name is a §2 document snapshot. */
+  nonInventoryName?: string;
 }
 
 /** One-shot produce-and-sell-directly run configuration taken from the sales
@@ -1488,6 +1523,15 @@ export interface Sale {
   saleNumber: string;
   partyId: string;
   partyName?: string; // hydrated read-time (JOIN parties)
+  /** NON-PARTY SALE (2026-12-18): the sale was booked against a typed entity
+   *  that is NOT a party in the database — a bill-to name for invoicing only
+   *  (no ledger, no consolidation). partyId is then NULL/undefined and the
+   *  money MUST have settled into a Cash/Bank account (never on credit). */
+  nonPartyName?: string;
+  /** NON-RST SALE (2026-12-18): a sales order WITHOUT an RST number — numbered
+   *  SO-YYYY-NNNN and carrying NO dispatch trip (no vehicle, driver, weight,
+   *  distance, site, fleet cost or transport). Sales Order stage only. */
+  isNonRst?: boolean;
   date: string; // YYYY-MM-DD (master creation date)
   status: OrderStatus; // computed server-side from stage history + flags
   notes?: string;
@@ -1736,6 +1780,13 @@ export interface Purchase {
    *  against the internal location party. Immutable from the Purchases module:
    *  it follows its sale (sourceSaleId FK) instead. */
   isInternal?: boolean;
+  /** PURCHASE ON SALE GRN (2026-12-18): system-generated for a sale line whose
+   *  item carries "purchase on sale" — the item is bought (from its configured
+   *  fixed vendor, at its fixed rate + slab) then sold, every time a sale
+   *  order books. NOT an internal transfer (no transport mirror — a party
+   *  sale's GRN is item-only). Immutable from the Purchases module: it follows
+   *  its sale (sourceSaleId FK) for its whole life. */
+  isPurchaseOnSale?: boolean;
   /** FK sales_orders — the sale whose transfer this GRN recorded. */
   sourceSaleId?: string;
   /** Hydrated read-time view (JOIN sales_orders) — the sale's RST number. */
@@ -1758,6 +1809,17 @@ export interface Purchase {
   settledDate?: string;
   items: PurchaseOrderItem[];
   stages: PurchaseOrderStage[]; // chronological (oldest first)
+  // INTERNAL TRANSFER GRN transport mirror (2026-12-18, user decision): the
+  // sale's fleet-cost row carried onto the PRIMARY internal GRN verbatim —
+  // same amount, same GST slab (rendered as its own row on the GRN document
+  // and included in the GRN stage total / payable voucher, in step with the
+  // sale's transport row). Secondary GRNs (multi-source sales) stay item-only.
+  // These are §2 exception-3 numeric snapshots of the sale at booking time.
+  transportCharges?: number;
+  freightGstRate?: number;
+  freightRatePerTonne?: number;
+  weightTonnes?: number;
+  distanceKm?: number;
   createdAt: string;
   updatedAt: string;
   // DONE-BY AUDIT (2026-11-21): mirrors Party.createdById (server-stamped
@@ -1820,9 +1882,17 @@ export interface SalesOrderItemInput {
   weightTonnes?: number;
   /** TRACKABLE lines: the chosen register units (quantity derives from these) */
   unitIds?: string[];
-  /** PRODUCE & SELL DIRECTLY: create a production run for THIS sale's line —
+  /** PURCHASE ON SALE: create a production run for THIS sale's line —
    *  run qty is locked to the line qty; output never touches stock. */
   produceDirect?: boolean;
+  /** NON-INVENTORY LINE (2026-12-18): a typed item NOT in the catalog — the
+   *  name + rate + GST + qty ride the document only (no stock, no ledger;
+   *  itemId is then undefined). */
+  nonInventoryName?: string;
+  /** PURCHASE ON SALE: this line's bulk-modal toggle — true mints the item's
+   *  configured purchase GRN alongside the sale, false opts the line out
+   *  (undefined = not configured / no choice; the item master decides). */
+  purchaseOnSale?: boolean;
   /** Run configuration for a produceDirect line (one-shot input; see
    *  SaleDirectRunInput — the run row persists it, not the sale line). */
   production?: SaleDirectRunInput;

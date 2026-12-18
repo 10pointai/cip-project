@@ -70,6 +70,13 @@ export interface OrderDisplay extends Order {
   /** INTERNAL TRANSFER GRN (2026-12-15): the system purchase auto-issued by a
    *  location sale — never editable/deletable from the Purchases module */
   isInternal?: boolean;
+  /** PURCHASE ON SALE GRN (2026-12-18): the system purchase auto-issued beside
+   *  a sale line whose item carries "purchase on sale" — the item bought from
+   *  its fixed configured vendor then sold; also never editable from Purchases */
+  isPurchaseOnSale?: boolean;
+  /** NON-PARTY SALE (2026-12-18): the typed bill-to name of a sale booked
+   *  against an entity that is NOT a party — no ledger; bank-settled only. */
+  nonPartyName?: string;
   sourceSaleId?: string;
   sourceSaleNumber?: string;
   /** Member of a consolidated sales invoice (locked + completed) */
@@ -77,6 +84,8 @@ export interface OrderDisplay extends Order {
   /** CREATE CANCELLED RST (2026-12-17): a frozen plain registration —
    *  no edit, no stages, no delete (recorded born-cancelled) */
   isCancelledRst?: boolean;
+  /** NON-RST SALE (2026-12-18): SO-numbered, no dispatch trip */
+  isNonRst?: boolean;
   /** Total line weight in tonnes (sales dispatch planning — hydrated sum) */
   weightTonnes?: number;
   // Which payment flow was applied: 'credit' (party ledger, no cash) /
@@ -121,6 +130,7 @@ export function saleToDisplay(s: Sale): OrderDisplay {
     location: li.location,
     weightTonnes: (li as any).weightTonnes,
     produceDirect: (li as any).produceDirect,
+    purchaseOnSale: (li as any).purchaseOnSale,
   }));
   const subtotal = items.reduce((sum, i) => sum + i.quantity * i.rate, 0);
   const taxAmount = items.reduce((sum, i) => sum + (i.quantity * i.rate * (i.gstRate || 0)) / 100, 0);
@@ -146,6 +156,7 @@ export function saleToDisplay(s: Sale): OrderDisplay {
       location: li.location,
       weightTonnes: (li as any).weightTonnes,
       produceDirect: (li as any).produceDirect,
+      purchaseOnSale: (li as any).purchaseOnSale,
     }) as OrderItem),
   }));
   return {
@@ -154,6 +165,8 @@ export function saleToDisplay(s: Sale): OrderDisplay {
     type: 'sales',
     partyId: s.partyId,
     partyName: s.partyName,
+    // NON-PARTY SALE (2026-12-18): the typed bill-to name (no party ledger)
+    nonPartyName: (s as any).nonPartyName,
     soldToLocationId: (s as any).soldToLocationId,
     soldToLocationName: (s as any).soldToLocationName,
     date: s.date,
@@ -180,6 +193,8 @@ export function saleToDisplay(s: Sale): OrderDisplay {
     isInvoiced: Boolean((s as any).isInvoiced),
     // CREATE CANCELLED RST (2026-12-17): the frozen plain-registration marker
     isCancelledRst: Boolean((s as any).isCancelledRst) || undefined,
+    // NON-RST SALE (2026-12-18): SO-numbered, no dispatch trip
+    isNonRst: Boolean((s as any).isNonRst) || undefined,
     settlementType: (s as any).settlementType || undefined,
     settlementAccountId: (s as any).settlementAccountId || undefined,
     settlementAccountName: (s as any).settlementAccountName || undefined,
@@ -228,8 +243,19 @@ export function purchaseToDisplay(p: Purchase): OrderDisplay {
     partyId: p.partyId || 'unassigned',
     partyName: p.partyName || (p.partyId ? undefined : 'Unassigned (RFQ Ingestion)'),
     isInternal: Boolean((p as any).isInternal),
+    // PURCHASE ON SALE GRN (2026-12-18): a sale-line's auto-minted purchase
+    // (the item's configured vendor, fixed rate/slab) — also system-owned
+    isPurchaseOnSale: Boolean((p as any).isPurchaseOnSale),
     sourceSaleId: (p as any).sourceSaleId,
     sourceSaleNumber: (p as any).sourceSaleNumber,
+    // TRANSPORT MIRROR (2026-12-18): the primary internal GRN carries its
+    // sale's fleet-cost row verbatim — rendered on the GRN stage document
+    // card like the sale-side transport row (charges + own GST slab)
+    transportCharges: (p as any).transportCharges || 0,
+    freightRatePerTonne: (p as any).freightRatePerTonne,
+    freightGstRate: (p as any).freightGstRate,
+    distanceKm: (p as any).distanceKm,
+    weightTonnes: (p as any).weightTonnes ?? (p as any).items?.reduce?.((s2: number, x2: any) => s2 + (Number(x2.weightTonnes) || 0), 0),
     date: p.date,
     status: p.status,
     purchaseStage: latestStage?.stageType,
@@ -320,7 +346,9 @@ export const isPurchaseLocked = (order: OrderDisplay) =>
   (order.purchaseStage || 'purchase_order') === 'goods_receipt' ||
   order.status === 'cancelled' ||
   // INTERNAL TRANSFER GRN (2026-12-15): follows its sale — no manual edits
-  Boolean(order.isInternal);
+  Boolean(order.isInternal) ||
+  // PURCHASE ON SALE GRN (2026-12-18): follows its sale — no manual edits
+  Boolean(order.isPurchaseOnSale);
 export const purchaseEditLabelFor = (order: OrderDisplay) =>
   (order.purchaseStage || 'purchase_order') === 'rfq' ? 'Edit Request Quotation' : 'Edit Purchase Order';
 export const canViewProforma = (order: OrderDisplay) => {

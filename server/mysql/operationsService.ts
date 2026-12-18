@@ -42,6 +42,12 @@ function mapItemRow(it: any): Item {
     taxRateGst: parseNum(it.tax_rate_gst, 18),
     salePrice: parseNum(it.sale_price),
     purchasePrice: parseNum(it.purchase_price),
+    // PURCHASE ON SALE (2026-12-18): the product's fixed vendor setup (§2 —
+    // the party is an FK id; the client resolves the display from the directory)
+    purchaseOnSaleEnabled: Boolean(it.purchase_on_sale_enabled),
+    purchaseOnSalePartyId: it.purchase_on_sale_party_id || undefined,
+    purchaseOnSaleRate: it.purchase_on_sale_rate !== null && it.purchase_on_sale_rate !== undefined ? parseNum(it.purchase_on_sale_rate) : undefined,
+    purchaseOnSaleGstRate: it.purchase_on_sale_gst_rate !== null && it.purchase_on_sale_gst_rate !== undefined ? parseNum(it.purchase_on_sale_gst_rate) : undefined,
     openingStock: it.opening_stock !== null && it.opening_stock !== undefined ? parseNum(it.opening_stock) : undefined,
     openingStockPrice: it.opening_stock_price !== null && it.opening_stock_price !== undefined ? parseNum(it.opening_stock_price) : undefined,
     openingStockDate: it.opening_stock_date || undefined,
@@ -123,7 +129,7 @@ async function attachMovementsToItems(items: Item[]): Promise<Item[]> {
     const itemIds = items.map((it) => it.id);
     const placeholders = itemIds.map(() => '?').join(',');
     const rows = await executeMysqlQuery(
-      `SELECT sm.*, p.name AS party_display,
+      `SELECT sm.*, p.name AS party_display, p.is_non_party AS party_is_non_party,
               loc.name AS location_display,
               veh.registration_number AS vehicle_display,
               u.full_name AS created_by_name,
@@ -183,6 +189,8 @@ async function attachMovementsToItems(items: Item[]): Promise<Item[]> {
         locationId: m.location_id || undefined,
         locationName: m.location_display || undefined,
         sourcePartyOrBatch: m.party_display || m.vehicle_display || m.subloc_display || undefined,
+        // NON-PARTY (2026-12-18): the party is a non-party sale's hidden holder
+        sourceIsNonParty: Boolean(m.party_display && Number(m.party_is_non_party) === 1) || undefined,
         notes: m.notes || undefined,
         createdById: m.created_by_id || undefined,
         createdByName: m.created_by_name || m.created_by_username || undefined,

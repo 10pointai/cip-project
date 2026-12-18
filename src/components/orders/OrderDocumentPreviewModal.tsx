@@ -242,9 +242,14 @@ export function OrderDocumentPreviewModal({
             <div className="space-y-1.5 border-r border-[#e1e2ec] pr-4">
               <h4 className="font-black text-[#44474e] uppercase tracking-wider text-[10px]">Recipient (Buyer Details)</h4>
               <div>
-                <p className="font-black text-sm text-[#1c1b1f]">{previewOrder.partyName}</p>
+                {/* NON-PARTY SALE (2026-12-18): the printed document bills the
+                    typed entity name (statutory snapshot — §2 exception) */}
+                <p className="font-black text-sm text-[#1c1b1f]">{previewOrder.partyName || (previewOrder as any).nonPartyName}</p>
                 {(() => {
                   const party = parties.find(p => p.id === previewOrder.partyId);
+                  if (!party && (previewOrder as any).nonPartyName) {
+                    return <p className="text-[10px] text-[#74777f] mt-1">Non-party sale — no billing address on record (cash-settled order)</p>;
+                  }
                   return party ? (
                     <div className="text-[10px] text-[#44474e] space-y-0.5 mt-1 font-medium text-left">
                       {party.tradeName && <p className="font-bold text-[#1c1b1f]">T/A: {party.tradeName}</p>}
@@ -365,8 +370,12 @@ export function OrderDocumentPreviewModal({
                   );
                 })}
                 {/* Fleet cost row — priced PER SALE (weight × distance × ₹/T-km);
-                    sits in the document just like an item line */}
-                {previewOrder.type === 'sales' && previewOrder.transportCharges && previewOrder.transportCharges > 0 && (
+                    sits in the document just like an item line. INTERNAL TRANSFER
+                    GRN mirror (2026-12-18): an internal GRN document mirrors its
+                    sale's transport row verbatim (same amount, same GST slab). */}
+                {Number(previewOrder.transportCharges) > 0 &&
+                  (previewOrder.type === 'sales' ||
+                    (previewOrder.type === 'purchase' && previewOrder.purchaseStage === 'goods_receipt')) && (
                   <tr className="bg-[#f3f3fa]/60 font-medium text-[11px] text-[#1c1b1f]">
                     <td className="py-3 px-3 border-r border-[#e1e2ec] text-center">{previewOrder.items.length + 1}</td>
                     <td className="py-3 px-3 border-r border-[#e1e2ec]">

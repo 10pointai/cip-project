@@ -74,10 +74,14 @@ salesRouter.post('/', requirePermission('manage_sales'), async (req: Authenticat
     // or vehicle; the server forces the stage to the sales order and records it
     // born-cancelled (frozen: no edit/stage/delete afterwards).
     const isCancelledRst = Boolean(data.isCancelledRst);
+    // NON-PARTY SALE (2026-12-18): a NON-PARTY row books against a TYPED
+    // bill-to name with NO party — the server books its money into the
+    // chosen bank account (credit is refused server-side too).
+    const isNonPartySale = Boolean(String(data.nonPartyName || '').trim());
     if (!isCancelledRst && (!Array.isArray(data.items) || data.items.length === 0)) {
       return res.status(400).json({ success: false, error: 'items are required' });
     }
-    if (!isCancelledRst && !isLocationTransfer && !data.partyId) {
+    if (!isCancelledRst && !isLocationTransfer && !isNonPartySale && !data.partyId) {
       return res.status(400).json({ success: false, error: 'partyId is required' });
     }
     // A DIRECT invoice (2026-10-28, client wish) is allowed: a sale created
@@ -90,7 +94,9 @@ salesRouter.post('/', requirePermission('manage_sales'), async (req: Authenticat
     // hidden there; the vehicle attaches when it advances to a sales order).
     const firstStageType = data.stage?.stageType || 'sales_order';
     const isQuotationOnly = firstStageType === 'quotation';
-    if (!isCancelledRst && !isQuotationOnly && !data.vehicleId && !data.vehicleNo) {
+    // NON-RST SALES (2026-12-18) carry no dispatch trip — no vehicle required.
+    const isNonRst = Boolean(data.isNonRst);
+    if (!isCancelledRst && !isNonRst && !isQuotationOnly && !data.vehicleId && !data.vehicleNo) {
       // Client directive: every dispatched sale carries a fleet vehicle
       // (vehicleId FK) or an OUTSOURCED one (typed vehicleNo)
       return res.status(400).json({ success: false, error: 'Attach a fleet vehicle or enter an outsourced vehicle number' });
